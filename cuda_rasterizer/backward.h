@@ -12,6 +12,7 @@
 #ifndef CUDA_RASTERIZER_BACKWARD_H_INCLUDED
 #define CUDA_RASTERIZER_BACKWARD_H_INCLUDED
 
+#include <cstdint>
 #include <cuda.h>
 #include "cuda_runtime.h"
 #include "device_launch_parameters.h"
@@ -61,7 +62,8 @@ namespace BACKWARD
 		float4* dL_dray_planes,
 		const float kernel_size,
 		const bool return_median_depth,
-		const bool median_depth_opacity_grad);
+		const bool median_depth_opacity_grad,
+		const bool median_depth_densify_grad);
 
 	void preprocess(
 		int P, int D, int M,

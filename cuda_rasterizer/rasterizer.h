@@ -138,6 +138,34 @@ namespace CudaRasterizer
 			int* radii = nullptr,
 			bool debug = false);
 
+		// Forward-only Marching-Tetrahedra transmittance point query.  There is
+		// NO kernel_size argument: the query path hardcodes 0.0f so that the
+		// conic alpha stays consistent with ray_plane.rsigma.
+		static int evaluateTransmittance(
+			std::function<char* (size_t)> geometryBuffer,
+			std::function<char* (size_t)> binningBuffer,
+			std::function<char* (size_t)> pointBuffer,
+			std::function<char* (size_t)> pointBinningBuffer,
+			std::function<char* (size_t)> tileBuffer,
+			std::function<char* (size_t)> duplicatedTileBuffer,
+			const int PN, const int P,
+			const int width, int height,
+			const float* points3D,
+			const float* means3D,
+			const float* opacities,
+			const float* scales,
+			const float scale_modifier,
+			const float* rotations,
+			const float* cov3D_precomp,
+			const float* viewmatrix,
+			const float* projmatrix,
+			const float* cam_pos,
+			const float tan_fovx, float tan_fovy,
+			const bool prefiltered,
+			float* out_transmittance,
+			bool* inside,
+			bool debug = false);
+
 		static void backward(
 			const int P, int D, int M, int R,
 			const float* background,
@@ -184,6 +212,7 @@ namespace CudaRasterizer
 			const bool* inside,
 			const bool return_median_depth,
 			const bool median_depth_opacity_grad,
+			const bool median_depth_densify_grad,
 			bool debug);
 	};
 };

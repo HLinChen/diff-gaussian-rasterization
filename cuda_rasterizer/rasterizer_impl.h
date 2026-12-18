@@ -83,7 +83,42 @@ namespace CudaRasterizer
 		static BinningState fromChunk(char*& chunk, size_t P);
 	};
 
-	template<typename T> 
+	// --- appended for the forward-only Marching-Tetrahedra transmittance query
+	// --- (transmittance.cu).  These are NEW structs: no existing state layout
+	// --- is touched, so the trained render/backward buffers keep their offsets.
+	struct PointState
+	{
+		size_t scan_size;
+		// point_ts[p] = ||p_cam|| (euclidean ray parameter, NOT camera-z).
+		float* point_ts;
+		float2* points2D;
+		char* scanning_space;
+		uint32_t* point_offsets;
+		uint32_t* tiles_touched;
+
+		static PointState fromChunk(char*& chunk, size_t P);
+	};
+
+	struct TransmittanceTileState
+	{
+		size_t scan_size;
+		uint2* gaussian_ranges;
+		uint2* point_ranges;
+		uint32_t* tile_rounds;
+		uint32_t* tile_offsets;
+		char* scanning_space;
+
+		static TransmittanceTileState fromChunk(char*& chunk, size_t N);
+	};
+
+	struct DuplicatedTileState
+	{
+		uint32_t* tile_id;
+
+		static DuplicatedTileState fromChunk(char*& chunk, size_t N);
+	};
+
+	template<typename T>
 	size_t required(size_t P)
 	{
 		char* size = nullptr;

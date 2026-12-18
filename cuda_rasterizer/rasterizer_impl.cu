@@ -29,6 +29,7 @@ namespace cg = cooperative_groups;
 #include "auxiliary.h"
 #include "forward.h"
 #include "backward.h"
+#include "transmittance.h"
 
 // Helper function to find the next-highest bit of the MSB
 // on the CPU.
@@ -203,6 +204,37 @@ CudaRasterizer::BinningState CudaRasterizer::BinningState::fromChunk(char*& chun
 	return binning;
 }
 
+CudaRasterizer::PointState CudaRasterizer::PointState::fromChunk(char*& chunk, size_t P)
+{
+	PointState points;
+	obtain(chunk, points.point_ts, P, 128);
+	obtain(chunk, points.points2D, P, 128);
+	obtain(chunk, points.tiles_touched, P, 128);
+	cub::DeviceScan::InclusiveSum(nullptr, points.scan_size, points.tiles_touched, points.tiles_touched, P);
+	obtain(chunk, points.scanning_space, points.scan_size, 128);
+	obtain(chunk, points.point_offsets, P, 128);
+	return points;
+}
+
+CudaRasterizer::TransmittanceTileState CudaRasterizer::TransmittanceTileState::fromChunk(char*& chunk, size_t N)
+{
+	TransmittanceTileState tiles;
+	obtain(chunk, tiles.gaussian_ranges, N, 128);
+	obtain(chunk, tiles.point_ranges, N, 128);
+	obtain(chunk, tiles.tile_rounds, N, 128);
+	obtain(chunk, tiles.tile_offsets, N, 128);
+	cub::DeviceScan::InclusiveSum(nullptr, tiles.scan_size, tiles.tile_rounds, tiles.tile_rounds, N);
+	obtain(chunk, tiles.scanning_space, tiles.scan_size, 128);
+	return tiles;
+}
+
+CudaRasterizer::DuplicatedTileState CudaRasterizer::DuplicatedTileState::fromChunk(char*& chunk, size_t N)
+{
+	DuplicatedTileState duplicated_tiles;
+	obtain(chunk, duplicated_tiles.tile_id, N, 128);
+	return duplicated_tiles;
+}
+
 // Forward rendering procedure for differentiable rasterization
 // of Gaussians.
 int CudaRasterizer::Rasterizer::forward(
@@ -373,6 +405,212 @@ int CudaRasterizer::Rasterizer::forward(
 	return num_rendered;
 }
 
+// Forward-only T(x) point query for Marching Tetrahedra extraction.
+//
+// The Gaussian side reuses the very same binning pipeline as `forward` (same
+// GeometryState layout, same duplicateWithKeys / identifyTileRanges / radix
+// sort), but preprocessing is done by the dedicated TRANSMITTANCE kernel so
+// that no SH / color / xyz_view / coef pointer is ever null on this path.  The
+// point side gets its own PointState + tile-batching state, then one CUDA block
+// per (tile, point batch) evaluates the transmittance product.
+int CudaRasterizer::Rasterizer::evaluateTransmittance(
+	std::function<char* (size_t)> geometryBuffer,
+	std::function<char* (size_t)> binningBuffer,
+	std::function<char* (size_t)> pointBuffer,
+	std::function<char* (size_t)> pointBinningBuffer,
+	std::function<char* (size_t)> tileBuffer,
+	std::function<char* (size_t)> duplicatedTileBuffer,
+	const int PN, const int P,
+	const int width, int height,
+	const float* points3D,
+	const float* means3D,
+	const float* opacities,
+	const float* scales,
+	const float scale_modifier,
+	const float* rotations,
+	const float* cov3D_precomp,
+	const float* viewmatrix,
+	const float* projmatrix,
+	const float* cam_pos,
+	const float tan_fovx, float tan_fovy,
+	const bool prefiltered,
+	float* out_transmittance,
+	bool* inside,
+	bool debug)
+{
+	const float focal_y = height / (2.0f * tan_fovy);
+	const float focal_x = width / (2.0f * tan_fovx);
+
+	const dim3 tile_grid((width + BLOCK_X - 1) / BLOCK_X, (height + BLOCK_Y - 1) / BLOCK_Y, 1);
+	const int num_tiles = tile_grid.x * tile_grid.y;
+
+	// ---- Gaussian side ---------------------------------------------------
+	size_t chunk_size = required<GeometryState>(P);
+	char* chunkptr = geometryBuffer(chunk_size);
+	GeometryState geomState = GeometryState::fromChunk(chunkptr, P);
+
+	size_t tile_chunk_size = required<TransmittanceTileState>(num_tiles);
+	char* tile_chunkptr = tileBuffer(tile_chunk_size);
+	TransmittanceTileState tileState = TransmittanceTileState::fromChunk(tile_chunkptr, num_tiles);
+
+	// INVARIANT #2: TRANSMITTANCE::preprocessGaussians has NO kernel_size
+	// argument; it hardcodes 0.0f internally.
+	CHECK_CUDA(TRANSMITTANCE::preprocessGaussians(
+		P,
+		means3D,
+		(glm::vec3*)scales,
+		scale_modifier,
+		(glm::vec4*)rotations,
+		opacities,
+		cov3D_precomp,
+		viewmatrix, projmatrix,
+		width, height,
+		focal_x, focal_y,
+		tan_fovx, tan_fovy,
+		geomState.internal_radii,
+		geomState.means2D,
+		geomState.depths,
+		geomState.cov3D,
+		geomState.conic_opacity,
+		geomState.ray_planes,
+		tile_grid,
+		geomState.tiles_touched,
+		prefiltered), debug)
+
+	CHECK_CUDA(cub::DeviceScan::InclusiveSum(geomState.scanning_space, geomState.scan_size, geomState.tiles_touched, geomState.point_offsets, P), debug)
+
+	int num_rendered = 0;
+	if (P > 0)
+		CHECK_CUDA(cudaMemcpy(&num_rendered, geomState.point_offsets + P - 1, sizeof(int), cudaMemcpyDeviceToHost), debug);
+
+	size_t binning_chunk_size = required<BinningState>(num_rendered);
+	char* binning_chunkptr = binningBuffer(binning_chunk_size);
+	BinningState binningState = BinningState::fromChunk(binning_chunkptr, num_rendered);
+
+	duplicateWithKeys << <(P + 255) / 256, 256 >> > (
+		P,
+		geomState.means2D,
+		geomState.depths,
+		geomState.point_offsets,
+		binningState.point_list_keys_unsorted,
+		binningState.point_list_unsorted,
+		geomState.internal_radii,
+		tile_grid);
+	CHECK_CUDA(, debug)
+
+	const int bit = getHigherMsb(num_tiles);
+	CHECK_CUDA(cub::DeviceRadixSort::SortPairs(
+		binningState.list_sorting_space,
+		binningState.sorting_size,
+		binningState.point_list_keys_unsorted, binningState.point_list_keys,
+		binningState.point_list_unsorted, binningState.point_list,
+		num_rendered, 0, 32 + bit), debug)
+
+	CHECK_CUDA(cudaMemset(tileState.gaussian_ranges, 0, num_tiles * sizeof(uint2)), debug);
+	if (num_rendered > 0)
+		identifyTileRanges << <(num_rendered + 255) / 256, 256 >> > (
+			num_rendered,
+			binningState.point_list_keys,
+			tileState.gaussian_ranges);
+	CHECK_CUDA(, debug)
+
+	// ---- Point side ------------------------------------------------------
+	size_t point_chunk_size = required<PointState>(PN);
+	char* point_chunkptr = pointBuffer(point_chunk_size);
+	PointState pointState = PointState::fromChunk(point_chunkptr, PN);
+
+	// INVARIANT #1: PointState::point_ts is filled with ||p_cam||.
+	CHECK_CUDA(TRANSMITTANCE::preprocessPoints(
+		PN,
+		points3D,
+		viewmatrix, projmatrix,
+		width, height,
+		focal_x, focal_y,
+		tan_fovx, tan_fovy,
+		pointState.points2D,
+		pointState.point_ts,
+		tile_grid,
+		pointState.tiles_touched,
+		prefiltered), debug)
+
+	CHECK_CUDA(cub::DeviceScan::InclusiveSum(pointState.scanning_space, pointState.scan_size, pointState.tiles_touched, pointState.point_offsets, PN), debug)
+
+	int num_evaluation = 0;
+	if (PN > 0)
+		CHECK_CUDA(cudaMemcpy(&num_evaluation, pointState.point_offsets + PN - 1, sizeof(int), cudaMemcpyDeviceToHost), debug);
+
+	// Hardening (missing in GGGS): nothing to evaluate -> out_transmittance /
+	// inside are already zero-initialised by the Python binding.
+	if (num_evaluation == 0)
+		return num_rendered;
+
+	size_t point_binning_chunk_size = required<BinningState>(num_evaluation);
+	char* point_binning_chunkptr = pointBinningBuffer(point_binning_chunk_size);
+	BinningState pointBinningState = BinningState::fromChunk(point_binning_chunkptr, num_evaluation);
+
+	CHECK_CUDA(TRANSMITTANCE::createWithKeys(
+		PN,
+		pointState.points2D,
+		pointState.point_offsets,
+		pointState.tiles_touched,
+		pointBinningState.point_list_keys_unsorted,
+		pointBinningState.point_list_unsorted,
+		tile_grid), debug)
+
+	CHECK_CUDA(cub::DeviceRadixSort::SortPairs(
+		pointBinningState.list_sorting_space,
+		pointBinningState.sorting_size,
+		pointBinningState.point_list_keys_unsorted, pointBinningState.point_list_keys,
+		pointBinningState.point_list_unsorted, pointBinningState.point_list,
+		num_evaluation, 0, 32 + bit), debug)
+
+	// Mandatory: tiles without any point must have a {0, 0} range, otherwise
+	// countPointBatches / the query kernel read uninitialised memory.
+	CHECK_CUDA(cudaMemset(tileState.point_ranges, 0, num_tiles * sizeof(uint2)), debug);
+	if (num_evaluation > 0)
+		identifyTileRanges << <(num_evaluation + 255) / 256, 256 >> > (
+			num_evaluation,
+			pointBinningState.point_list_keys,
+			tileState.point_ranges);
+	CHECK_CUDA(, debug)
+
+	CHECK_CUDA(TRANSMITTANCE::countPointBatches(num_tiles, tileState.point_ranges, tileState.tile_rounds), debug)
+	CHECK_CUDA(cub::DeviceScan::InclusiveSum(tileState.scanning_space, tileState.scan_size, tileState.tile_rounds, tileState.tile_offsets, num_tiles), debug)
+
+	int num_duplicated_tiles = 0;
+	if (num_tiles > 0)
+		CHECK_CUDA(cudaMemcpy(&num_duplicated_tiles, tileState.tile_offsets + num_tiles - 1, sizeof(int), cudaMemcpyDeviceToHost), debug);
+	if (num_duplicated_tiles == 0)
+		return num_rendered;
+
+	size_t dup_tile_chunk_size = required<DuplicatedTileState>(num_duplicated_tiles);
+	char* dup_tile_chunkptr = duplicatedTileBuffer(dup_tile_chunk_size);
+	DuplicatedTileState duplicatedTileState = DuplicatedTileState::fromChunk(dup_tile_chunkptr, num_duplicated_tiles);
+
+	CHECK_CUDA(TRANSMITTANCE::setBlockId(num_tiles, tileState.tile_offsets, tileState.tile_rounds, duplicatedTileState.tile_id), debug)
+
+	// INVARIANT #4: this kernel uses stochasticSolidFactor from ray_plane.h,
+	// just like the continuous median-depth solve in forward.cu.
+	CHECK_CUDA(TRANSMITTANCE::evaluate(
+		num_duplicated_tiles,
+		duplicatedTileState.tile_id,
+		tileState.tile_offsets,
+		tileState.gaussian_ranges,
+		tileState.point_ranges,
+		binningState.point_list,
+		pointBinningState.point_list,
+		width, height,
+		pointState.points2D,
+		pointState.point_ts,
+		geomState.means2D,
+		geomState.conic_opacity,
+		geomState.ray_planes,
+		out_transmittance,
+		inside), debug)
+
+	return num_rendered;
+}
+
 // Produce necessary gradients for optimization, corresponding
 // to forward render pass
 void CudaRasterizer::Rasterizer::backward(
@@ -421,6 +659,7 @@ void CudaRasterizer::Rasterizer::backward(
 	const bool* inside,
 	const bool return_median_depth,
 	const bool median_depth_opacity_grad,
+	const bool median_depth_densify_grad,
 	bool debug)
 {
 	GeometryState geomState = GeometryState::fromChunk(geom_buffer, P);
@@ -486,7 +725,8 @@ void CudaRasterizer::Rasterizer::backward(
 		(float4*)dL_dray_planes,
 		kernel_size,
 		return_median_depth,
-		median_depth_opacity_grad), debug)
+		median_depth_opacity_grad,
+		median_depth_densify_grad), debug)
 
 	// Take care of the rest of preprocessing. Was the precomputed covariance
 	// given to us or a scales/rot pair? If precomputed, pass that. If not,

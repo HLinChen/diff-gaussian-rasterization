@@ -456,6 +456,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 	const torch::Tensor& dL_dout_median_depth,
 	const bool return_median_depth,
 	const bool median_depth_opacity_grad,
+	const bool median_depth_densify_grad,
 	const float kernel_size)
 {
   const int P = means3D.size(0);
@@ -542,10 +543,104 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 	  inside.contiguous().data<bool>(),
 	  do_median,
 	  median_depth_opacity_grad,
+	  do_median && median_depth_densify_grad,
 	  debug);
   }
 
   return std::make_tuple(dL_dmeans2D, dL_dmeans2D_densify, dL_dcolors, dL_dnormals, dL_dobjects, dL_dopacity, dL_dmeans3D, dL_dcov3D, dL_dsh, dL_dscales, dL_drotations);
+}
+
+// Forward-only GGGS transmittance query (Marching Tetrahedra extraction).
+// There is NO backward: use this under @torch.no_grad().
+//
+// INVARIANT #2: unlike GGGS's evaluateTransmittancefromSingleView, this binding
+// has no kernel_size argument at all.  The CUDA driver hardcodes 0.0f so the
+// 2D conic alpha stays consistent with ray_plane.rsigma (undilated cov3D).
+std::tuple<int, torch::Tensor, torch::Tensor>
+evaluateTransmittancefromSingleView(
+	const torch::Tensor& points3D,
+	const torch::Tensor& means3D,
+	const torch::Tensor& opacity,
+	const torch::Tensor& scales,
+	const torch::Tensor& rotations,
+	const float scale_modifier,
+	const torch::Tensor& cov3D_precomp,
+	const torch::Tensor& viewmatrix,
+	const torch::Tensor& projmatrix,
+	const float tan_fovx,
+	const float tan_fovy,
+	const int image_height,
+	const int image_width,
+	const torch::Tensor& campos,
+	const bool prefiltered,
+	const bool debug)
+{
+  if (means3D.ndimension() != 2 || means3D.size(1) != 3) {
+    AT_ERROR("means3D must have dimensions (num_points, 3)");
+  }
+  if (points3D.ndimension() != 2 || points3D.size(1) != 3) {
+    AT_ERROR("points3D must have dimensions (num_points, 3)");
+  }
+
+  const int PN = points3D.size(0);
+  const int P  = means3D.size(0);
+  const int H  = image_height;
+  const int W  = image_width;
+
+  auto float_opts = means3D.options().dtype(torch::kFloat32);
+  auto bool_opts  = means3D.options().dtype(torch::kBool);
+
+  // Outside points keep T == 0 and inside == false; they must be excluded by
+  // the caller (the `inside` mask is returned for exactly this purpose).
+  torch::Tensor out_transmittance = torch::full({PN}, 0.0, float_opts);
+  torch::Tensor inside            = torch::full({PN}, false, bool_opts);
+
+  torch::Device device(torch::kCUDA);
+  torch::TensorOptions options(torch::kByte);
+  torch::Tensor geomBuffer           = torch::empty({0}, options.device(device));
+  torch::Tensor binningBuffer        = torch::empty({0}, options.device(device));
+  torch::Tensor pointBuffer          = torch::empty({0}, options.device(device));
+  torch::Tensor point_binningBuffer  = torch::empty({0}, options.device(device));
+  torch::Tensor tileBuffer           = torch::empty({0}, options.device(device));
+  torch::Tensor duplicatedtileBuffer = torch::empty({0}, options.device(device));
+
+  std::function<char*(size_t)> geomFunc           = resizeFunctional(geomBuffer);
+  std::function<char*(size_t)> binningFunc        = resizeFunctional(binningBuffer);
+  std::function<char*(size_t)> pointFunc          = resizeFunctional(pointBuffer);
+  std::function<char*(size_t)> point_binningFunc  = resizeFunctional(point_binningBuffer);
+  std::function<char*(size_t)> tileFunc           = resizeFunctional(tileBuffer);
+  std::function<char*(size_t)> duplicatedtileFunc = resizeFunctional(duplicatedtileBuffer);
+
+  int rendered = 0;
+  if (P != 0 && PN != 0)
+  {
+    rendered = CudaRasterizer::Rasterizer::evaluateTransmittance(
+      geomFunc,
+      binningFunc,
+      pointFunc,
+      point_binningFunc,
+      tileFunc,
+      duplicatedtileFunc,
+      PN, P,
+      W, H,
+      points3D.contiguous().data_ptr<float>(),
+      means3D.contiguous().data_ptr<float>(),
+      opacity.contiguous().data_ptr<float>(),
+      scales.contiguous().data_ptr<float>(),
+      scale_modifier,
+      rotations.contiguous().data_ptr<float>(),
+      cov3D_precomp.contiguous().data_ptr<float>(),
+      viewmatrix.contiguous().data_ptr<float>(),
+      projmatrix.contiguous().data_ptr<float>(),
+      campos.contiguous().data_ptr<float>(),
+      tan_fovx,
+      tan_fovy,
+      prefiltered,
+      out_transmittance.contiguous().data_ptr<float>(),
+      inside.contiguous().data_ptr<bool>(),
+      debug);
+  }
+  return std::make_tuple(rendered, out_transmittance, inside);
 }
 
 torch::Tensor markVisible(

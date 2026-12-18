@@ -24,6 +24,11 @@ add_library(CudaRasterizer
 	cuda_rasterizer/backward.cu
 	cuda_rasterizer/forward.h
 	cuda_rasterizer/forward.cu
+	cuda_rasterizer/config.h
+	cuda_rasterizer/cov_utils.h
+	cuda_rasterizer/ray_plane.h
+	cuda_rasterizer/transmittance.h
+	cuda_rasterizer/transmittance.cu
 	cuda_rasterizer/auxiliary.h
 	cuda_rasterizer/rasterizer_impl.cu
 	cuda_rasterizer/rasterizer_impl.h

@@ -735,7 +735,8 @@ renderCUDA(
 	const float* __restrict__ dL_dmedian_depth,
 	float4* __restrict__ dL_dray_planes,
 	const float kernel_size,
-	const bool median_depth_opacity_grad
+	const bool median_depth_opacity_grad,
+	const bool median_depth_densify_grad
 )
 {
 	// We rasterize again. Compute necessary block info.
@@ -859,7 +860,10 @@ renderCUDA(
 	//
 	// It writes ONLY dL_dray_planes (-> means3D / scales / rotations / cov3D),
 	// dL_dconic2D and - if explicitly enabled - dL_dopacity.
-	// CRITICAL INVARIANT #1: it NEVER writes dL_dmean2D / dL_dmean2D_densify.
+	// CRITICAL INVARIANT #1: by default it NEVER writes dL_dmean2D /
+	// dL_dmean2D_densify.  `median_depth_densify_grad` (default False) is the
+	// one opt-in switch that restores GGGS's d(t_peak)/d(d.xy) branch for the
+	// geometry-driven densification A/B test.
 	// -----------------------------------------------------------------------
 	if (MEDIAN)
 	{
@@ -955,8 +959,26 @@ renderCUDA(
 				const int global_id = collected_id[j];
 
 				// t_peak = rp.x * d.x + rp.y * d.y + rp.z
-				// NOTE: the d(t_peak)/d(d.xy) branch (which GGGS folds into
-				// dL_dmean2D) is deliberately NOT taken - see invariant #1.
+				// d(t_peak)/d(d.xy) = ray_plane.xy.  GGGS folds it into
+				// dL_dmean2D; ours keeps it behind `median_depth_densify_grad`
+				// (default False == CRITICAL INVARIANT #1: exactly 0.0
+				// contribution from dL/d(median_depth)).
+				if (median_depth_densify_grad)
+				{
+					const float dL_ddelx_m = dL_dt_peak * rp.x * ddelx_dx;
+					const float dL_ddely_m = dL_dt_peak * rp.y * ddely_dy;
+					const float absx = fabsf(dL_ddelx_m);
+					const float absy = fabsf(dL_ddely_m);
+					// Signed channels (consumed by BACKWARD::preprocess).
+					atomicAdd(&dL_dmean2D[global_id].x, dL_ddelx_m);
+					atomicAdd(&dL_dmean2D[global_id].y, dL_ddely_m);
+					// GGGS's abs channel |x| + |y|.
+					atomicAdd(&dL_dmean2D[global_id].z, absx + absy);
+					// Our densification accumulator uses per-channel abs.
+					atomicAdd(&dL_dmean2D_densify[global_id].x, absx);
+					atomicAdd(&dL_dmean2D_densify[global_id].y, absy);
+					atomicAdd(&dL_dmean2D_densify[global_id].z, absx + absy);
+				}
 				atomicAdd(&dL_dray_planes[global_id].x, dL_dt_peak * d.x);
 				atomicAdd(&dL_dray_planes[global_id].y, dL_dt_peak * d.y);
 				atomicAdd(&dL_dray_planes[global_id].z, dL_dt_peak);
@@ -1391,7 +1413,8 @@ void BACKWARD::render(
 	float4* dL_dray_planes,
 	const float kernel_size,
 	const bool return_median_depth,
-	const bool median_depth_opacity_grad)
+	const bool median_depth_opacity_grad,
+	const bool median_depth_densify_grad)
 {
 #define RENDER_BACKWARD_CUDA_CALL(MEDIAN_FLAG)                                      \
 	renderCUDA<NUM_CHANNELS, NUM_OBJECTS, MEDIAN_FLAG> << <grid, block >> >(        \
@@ -1432,7 +1455,8 @@ void BACKWARD::render(
 		dL_dmedian_depth,                                                           \
 		dL_dray_planes,                                                             \
 		kernel_size,                                                                \
-		median_depth_opacity_grad)
+		median_depth_opacity_grad,                                                  \
+		median_depth_densify_grad)
 
 	if (return_median_depth)
 		RENDER_BACKWARD_CUDA_CALL(true);

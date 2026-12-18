@@ -15,6 +15,11 @@
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("rasterize_gaussians", &RasterizeGaussiansCUDA);
   m.def("rasterize_gaussians_backward", &RasterizeGaussiansBackwardCUDA);
+  // Forward-only Marching-Tetrahedra transmittance query (no backward).
+  m.def("evaluate_transmittance_single_view", &evaluateTransmittancefromSingleView);
+  // Legacy GGGS spelling (including their "signle" typo) for callers ported
+  // verbatim from GGGS's mesh_extract_tetrahedra.py / gaussian_renderer.
+  m.def("evaluate_transmittance_from_signle_view", &evaluateTransmittancefromSingleView);
   m.def("mark_visible", &markVisible);
   m.def("count_gaussians", &CountGaussiansCUDA);
   m.def("visi_gaussians", &VisiGaussiansCUDA);

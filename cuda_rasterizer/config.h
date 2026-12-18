@@ -55,4 +55,12 @@
 #define MEDIAN_MAX_RSIGMA 1e4f
 #define MEDIAN_MIN_VB 1e-7f
 
+// ---------------------------------------------------------------------------
+// Forward-only Marching-Tetrahedra transmittance query (transmittance.cu).
+// Number of query points handled by each thread of one duplicated-tile block:
+// one block covers BLOCK_SIZE * TRANSMITTANCE_SAMPLE_BATCH_SIZE points.
+// `countPointBatches` and the evaluate kernel MUST use the same value.
+// ---------------------------------------------------------------------------
+#define TRANSMITTANCE_SAMPLE_BATCH_SIZE 1
+
 #endif

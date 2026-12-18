@@ -23,6 +23,123 @@ def cpu_deep_copy_tuple(input_tuple):
     copied_tensors = [item.cpu().clone() if isinstance(item, torch.Tensor) else item for item in input_tuple]
     return tuple(copied_tensors)
 
+
+# ---------------------------------------------------------------------------
+# Forward-only Marching-Tetrahedra transmittance query (GGGS stochastic solids)
+# ---------------------------------------------------------------------------
+
+def _transmittance_c_args(points, means3D, opacities, scales, rotations,
+                          cov3D_precomp, raster_settings):
+    """Argument tuple for _C.evaluate_transmittance_single_view.
+
+    NOTE: there is deliberately no `kernel_size` here: the CUDA query path
+    hardcodes 0.0f (INVARIANT #2) so that the 2D conic alpha matches the
+    undilated 3D covariance used for ray_plane.rsigma.
+    """
+    return (
+        points,
+        means3D,
+        opacities,
+        scales,
+        rotations,
+        raster_settings.scale_modifier,
+        cov3D_precomp,
+        raster_settings.viewmatrix,
+        raster_settings.projmatrix,
+        raster_settings.tanfovx,
+        raster_settings.tanfovy,
+        raster_settings.image_height,
+        raster_settings.image_width,
+        raster_settings.campos,
+        raster_settings.prefiltered,
+        raster_settings.debug,
+    )
+
+
+def _evaluate_transmittance_single_view_raw(points, means3D, opacities, scales,
+                                            rotations, cov3D_precomp,
+                                            raster_settings):
+    """Return (num_rendered, T [PN] float32, inside [PN] bool). Forward-only."""
+    args = _transmittance_c_args(points, means3D, opacities, scales, rotations,
+                                 cov3D_precomp, raster_settings)
+    if raster_settings.debug:
+        cpu_args = cpu_deep_copy_tuple(args)  # Copy them before they can be corrupted
+        try:
+            return _C.evaluate_transmittance_single_view(*args)
+        except Exception as ex:
+            torch.save(cpu_args, "snapshot_fw.dump")
+            print("\nAn error occured in forward. Please forward snapshot_fw.dump for debugging.")
+            raise ex
+    return _C.evaluate_transmittance_single_view(*args)
+
+
+def _prepare_transmittance_inputs(points, scales, rotations, cov3D_precomp,
+                                  raster_settings):
+    if raster_settings is None:
+        raise ValueError("evaluate_transmittance_single_view requires raster_settings")
+    if ((scales is None or rotations is None) and cov3D_precomp is None) or (
+        (scales is not None or rotations is not None) and cov3D_precomp is not None
+    ):
+        raise Exception("Please provide exactly one of either scale/rotation pair or precomputed 3D covariance!")
+    if scales is None:
+        scales = torch.Tensor([])
+    if rotations is None:
+        rotations = torch.Tensor([])
+    if cov3D_precomp is None:
+        cov3D_precomp = torch.Tensor([])
+    return scales, rotations, cov3D_precomp
+
+
+@torch.no_grad()
+def evaluate_transmittance_single_view(points, means3D, opacities, scales=None,
+                                       rotations=None, cov3D_precomp=None,
+                                       raster_settings=None):
+    """Evaluate the GGGS stochastic-solid transmittance T(x) for query points.
+
+    `points` is a single float32 [N, 3] tensor (or a list/tuple of such chunks,
+    in which case a list of T chunks is returned).  The result is a float32 [N]
+    tensor in [0, 1]; points outside the frustum / image are 0.0 (use
+    `evaluate_transmittance_single_view_with_inside` to get the validity mask).
+
+    There is NO autograd graph and NO backward kernel: extraction runs entirely
+    under @torch.no_grad().
+    """
+    scales, rotations, cov3D_precomp = _prepare_transmittance_inputs(
+        points, scales, rotations, cov3D_precomp, raster_settings)
+
+    def one(p):
+        if p.ndimension() != 2 or p.size(1) != 3:
+            raise ValueError("points must have dimensions (num_points, 3)")
+        _, T, _ = _evaluate_transmittance_single_view_raw(
+            p.contiguous(), means3D, opacities, scales, rotations,
+            cov3D_precomp, raster_settings)
+        return T
+
+    if isinstance(points, (list, tuple)):
+        return [one(p) for p in points]
+    return one(points)
+
+
+@torch.no_grad()
+def evaluate_transmittance_single_view_with_inside(points, means3D, opacities,
+                                                   scales=None, rotations=None,
+                                                   cov3D_precomp=None,
+                                                   raster_settings=None):
+    """Same as evaluate_transmittance_single_view, but also returns `inside`.
+
+    Useful for Marching Tetrahedra: `sdf = max_over_views(T(x)) - 0.5` must
+    ignore points whose `inside` mask is False in every view.
+    """
+    scales, rotations, cov3D_precomp = _prepare_transmittance_inputs(
+        points, scales, rotations, cov3D_precomp, raster_settings)
+    if points.ndimension() != 2 or points.size(1) != 3:
+        raise ValueError("points must have dimensions (num_points, 3)")
+    _, T, inside = _evaluate_transmittance_single_view_raw(
+        points.contiguous(), means3D, opacities, scales, rotations,
+        cov3D_precomp, raster_settings)
+    return T, inside
+
+
 def rasterize_gaussians(
     means3D,
     means2D,
@@ -446,6 +563,7 @@ class _RasterizeGaussians(torch.autograd.Function):
                 grad_median_depth,
                 raster_settings.return_median_depth,
                 raster_settings.median_depth_opacity_grad,
+                raster_settings.median_depth_densify_grad,
                 raster_settings.kernel_size)
 
         # Compute gradients for relevant tensors by invoking backward method
@@ -504,6 +622,12 @@ class GaussianRasterizationSettings(NamedTuple):
     median_depth_opacity_grad : bool = False
     # Mip-Splatting 2D low-pass dilation; 0.0 keeps the legacy +0.3 filter.
     kernel_size : float = 0.0
+    # A/B switch for geometry-driven densification (GGGS's T4).  When False
+    # (default), dL/d(median_depth) contributes EXACTLY 0.0 to grad_means2D /
+    # grad_means2D_densify (CRITICAL INVARIANT #1).  When True, the
+    # d(t_peak)/d(d.xy) branch is accumulated into both, including the abs
+    # channel, matching GGGS's render_backward.cu.
+    median_depth_densify_grad : bool = False
 
 class GaussianRasterizer(nn.Module):
     def __init__(self, raster_settings):
@@ -511,15 +635,30 @@ class GaussianRasterizer(nn.Module):
         self.raster_settings = raster_settings
 
     def markVisible(self, positions):
-        # Mark visible points (based on frustum culling for camera) with a boolean 
+        # Mark visible points (based on frustum culling for camera) with a boolean
         with torch.no_grad():
             raster_settings = self.raster_settings
             visible = _C.mark_visible(
                 positions,
                 raster_settings.viewmatrix,
                 raster_settings.projmatrix)
-            
+
         return visible
+
+    @torch.no_grad()
+    def evaluate_transmittance(self, points3D, means3D, opacities,
+                               scales=None, rotations=None, cov3Ds_precomp=None):
+        """GGGS-compatible (transmittance, inside) point query.
+
+        `kernel_size` is intentionally NOT exposed: the query path hardcodes 0.0
+        so that T(unproject(median_depth)) == 0.5 (see INVARIANT #2).
+        """
+        scales, rotations, cov3D_precomp = _prepare_transmittance_inputs(
+            points3D, scales, rotations, cov3Ds_precomp, self.raster_settings)
+        _, transmittance, inside = _evaluate_transmittance_single_view_raw(
+            points3D.contiguous(), means3D, opacities, scales, rotations,
+            cov3D_precomp, self.raster_settings)
+        return transmittance, inside
 
     def forward(self, means3D, means2D, means2D_densify, opacities, shs = None, colors_precomp = None, normals_precomp=None, semantics_precomp = None, scales = None, rotations = None, cov3D_precomp = None, dirs=None, inside=None):
         
