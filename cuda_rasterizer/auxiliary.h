@@ -187,8 +187,6 @@ throw std::runtime_error(cudaGetErrorString(ret)); \
 } \
 }
 
-#endif
-
 
 // ------------------------ FLOAT3/4 UTILS ------------------------
 __forceinline__ __device__ float index(const float3 &v, int idx) {
@@ -269,3 +267,8 @@ __forceinline__ __device__ float intersect(
 
 	return p_z;
 }
+
+// NOTE: the include guard used to close right after CHECK_CUDA, leaving the
+// helpers above unguarded.  It now wraps the whole file so that auxiliary.h can
+// safely be included more than once per translation unit (ray_plane.h does).
+#endif

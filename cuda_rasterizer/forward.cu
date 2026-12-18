@@ -12,6 +12,7 @@
 #include "forward.h"
 #include "auxiliary.h"
 #include "config.h"
+#include "ray_plane.h"
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
 
@@ -73,7 +74,15 @@ __device__ glm::vec3 computeColorFromSH(int idx, int deg, int max_coeffs, const 
 }
 
 // Forward version of 2D covariance matrix computation
-__device__ float3 computeCov2D(const float3& mean, float focal_x, float focal_y, float tan_fovx, float tan_fovy, const float* cov3D, const float* viewmatrix)
+//
+// `kernel_size == 0` (default) reproduces the original 3DGS low-pass filter
+// (+0.3 on the diagonal) and returns coef == 1.0f exactly, i.e. the legacy
+// behaviour is bit-for-bit preserved.
+// `kernel_size > 0` switches to the Mip-Splatting / GGGS 2D dilation: the
+// diagonal is inflated by `kernel_size` and the opacity is rescaled by
+// coef = sqrt(det(Sigma) / det(Sigma + kernel_size * I)) so that the total
+// integrated opacity of the splat is preserved.
+__device__ float3 computeCov2D(const float3& mean, float focal_x, float focal_y, float tan_fovx, float tan_fovy, const float kernel_size, const float* cov3D, const float* viewmatrix, float& coef)
 {
 	// The following models the steps outlined by equations 29
 	// and 31 in "EWA Splatting" (Zwicker et al., 2002). 
@@ -107,10 +116,23 @@ __device__ float3 computeCov2D(const float3& mean, float focal_x, float focal_y,
 
 	glm::mat3 cov = glm::transpose(T) * glm::transpose(Vrk) * T;
 
-	// Apply low-pass filter: every Gaussian should be at least
-	// one pixel wide/high. Discard 3rd row and column.
-	cov[0][0] += 0.3f;
-	cov[1][1] += 0.3f;
+	if (kernel_size > 0.0f)
+	{
+		// Mip-Splatting style dilation with opacity compensation (as in GGGS).
+		const float det_0 = fmaxf(1e-6f, cov[0][0] * cov[1][1] - cov[0][1] * cov[0][1]);
+		const float det_1 = fmaxf(1e-6f, (cov[0][0] + kernel_size) * (cov[1][1] + kernel_size) - cov[0][1] * cov[0][1]);
+		coef = sqrtf(det_0 / det_1);
+		cov[0][0] += kernel_size;
+		cov[1][1] += kernel_size;
+	}
+	else
+	{
+		// Apply low-pass filter: every Gaussian should be at least
+		// one pixel wide/high. Discard 3rd row and column.
+		coef = 1.0f;
+		cov[0][0] += 0.3f;
+		cov[1][1] += 0.3f;
+	}
 	return { float(cov[0][0]), float(cov[0][1]), float(cov[1][1]) };
 }
 
@@ -171,6 +193,7 @@ __global__ void preprocessCUDA(int P, int D, int M,
 	const int W, int H,
 	const float tan_fovx, float tan_fovy,
 	const float focal_x, float focal_y,
+	const float kernel_size,
 	int* radii,
 	float2* points_xy_image,
 	float3* pints_xyz_view,
@@ -178,6 +201,8 @@ __global__ void preprocessCUDA(int P, int D, int M,
 	float* cov3Ds,
 	float* rgb,
 	float4* conic_opacity,
+	float* coefs,
+	float4* ray_planes,
 	const dim3 grid,
 	uint32_t* tiles_touched,
 	bool prefiltered)
@@ -190,6 +215,7 @@ __global__ void preprocessCUDA(int P, int D, int M,
 	// this Gaussian will not be processed further.
 	radii[idx] = 0; // bounding box radius
 	tiles_touched[idx] = 0;
+	coefs[idx] = 1.0f;
 
 	// Perform near culling, quit if outside.
 	float3 p_view;
@@ -216,7 +242,8 @@ __global__ void preprocessCUDA(int P, int D, int M,
 	}
 
 	// Compute 2D screen-space covariance matrix
-	float3 cov = computeCov2D(p_orig, focal_x, focal_y, tan_fovx, tan_fovy, cov3D, viewmatrix);
+	float coef;
+	float3 cov = computeCov2D(p_orig, focal_x, focal_y, tan_fovx, tan_fovy, kernel_size, cov3D, viewmatrix, coef);
 
 	// Invert covariance (EWA algorithm)
 	float det = (cov.x * cov.z - cov.y * cov.y);
@@ -249,20 +276,38 @@ __global__ void preprocessCUDA(int P, int D, int M,
 		rgb[idx * C + 2] = result.z;
 	}
 
+	// GGGS stochastic-solid ray parameterisation (only needed for the optional
+	// continuous median depth; `ray_planes == nullptr` keeps this free).
+	if (ray_planes != nullptr)
+	{
+		float4 ray_plane;
+		computeRayPlane(
+			p_orig, focal_x, focal_y, tan_fovx, tan_fovy,
+			cov3D, viewmatrix,
+			(scales != nullptr && rotations != nullptr) ? (const glm::vec3*)(scales + idx) : nullptr,
+			(scales != nullptr && rotations != nullptr) ? (const glm::vec4*)(rotations + idx) : nullptr,
+			scale_modifier,
+			ray_plane);
+		ray_planes[idx] = ray_plane;
+	}
+
 	// Store some useful helper data for the next steps.
 	depths[idx] = p_view.z;
 	pints_xyz_view[idx] = p_view;
 	radii[idx] = my_radius;
 	points_xy_image[idx] = point_image;
-	// Inverse 2D covariance and opacity neatly pack into one float4
-	conic_opacity[idx] = { conic.x, conic.y, conic.z, opacities[idx] };
+	// Inverse 2D covariance and opacity neatly pack into one float4.
+	// coef == 1.0f exactly when kernel_size == 0, so this is bitwise identical
+	// to the legacy `opacities[idx]`.
+	conic_opacity[idx] = { conic.x, conic.y, conic.z, opacities[idx] * coef };
+	coefs[idx] = coef;
 	tiles_touched[idx] = (rect_max.y - rect_min.y) * (rect_max.x - rect_min.x);
 }
 
 // Main rasterization method. Collaboratively works on one tile per
 // block, each thread treats one pixel. Alternates between fetching 
 // and rasterizing data.
-template <uint32_t CHANNELS, uint32_t OBJECTS>
+template <uint32_t CHANNELS, uint32_t OBJECTS, bool MEDIAN>
 __global__ void __launch_bounds__(BLOCK_X * BLOCK_Y)
 renderCUDA(
 	const uint2* __restrict__ ranges,
@@ -276,10 +321,17 @@ renderCUDA(
 	const float* __restrict__ obj_features,
 	const float* __restrict__ dirs,
 	const float4* __restrict__ conic_opacity,
+	const float4* __restrict__ ray_planes,
+	const float focal_x, const float focal_y,
 	float* __restrict__ final_T,
 	uint32_t* __restrict__ n_contrib,
+	uint32_t* __restrict__ max_contrib,
 	const float* __restrict__ bg_color,
 	float* __restrict__ out_color,
+	float* __restrict__ out_median_depth,
+	float* __restrict__ out_median_valid,
+	float* __restrict__ median_t_buf,
+	float* __restrict__ median_dTdt_buf,
 	const bool* __restrict__ inside_gs)
 {
 	// grid block thread; 一个block对应一个tile，一个thread对应一个pixel
@@ -287,6 +339,7 @@ renderCUDA(
 	// Identify current tile and associated min/max pixel range.
 	auto block = cg::this_thread_block();
 	uint32_t horizontal_blocks = (W + BLOCK_X - 1) / BLOCK_X;											// 水平有多少个block
+	uint32_t block_id = block.group_index().y * horizontal_blocks + block.group_index().x;
 	uint2 pix_min = { block.group_index().x * BLOCK_X, block.group_index().y * BLOCK_Y };				// 这个block/tile 起始的pixel位置
 	uint2 pix_max = { min(pix_min.x + BLOCK_X, W), min(pix_min.y + BLOCK_Y , H) };						// 这个block/tile 终止的pixel位置
 	uint2 pix = { pix_min.x + block.thread_index().x, pix_min.y + block.thread_index().y };				// 当前thread处理的pixel位置
@@ -304,10 +357,30 @@ renderCUDA(
 		dir_pix = {dirs[pix_id], dirs[H * W + pix_id], dirs[2 * H * W + pix_id]};
 	}
 
+	// z-component of the UNIT camera-space ray for this pixel.  The continuous
+	// median is solved for the euclidean ray parameter t, so camera-z depth is
+	//      z_med = t_med * dir_z_cam
+	// which is exactly the convention of outmap[3:4] (auxiliary.h::intersect
+	// returns `t * d.z`).  Normalising `dirs` here makes the conversion correct
+	// for both a unit `dirs` and an unnormalised pinhole ray (x_cam, y_cam, 1).
+	float dir_z_cam = 1.0f;
+	if (MEDIAN)
+	{
+		if (dirs != nullptr && inside)
+			dir_z_cam = dir_pix.z * rnorm3df(dir_pix.x, dir_pix.y, dir_pix.z);
+		else
+		{
+			const float2 pixnf = {
+				(pixf.x - (float)(W - 1) * 0.5f) / focal_x,
+				(pixf.y - (float)(H - 1) * 0.5f) / focal_y };
+			dir_z_cam = rnorm3df(pixnf.x, pixnf.y, 1.0f);
+		}
+	}
+
 	// Load start/end range of IDs to process in bit sorted list.
 	// 当前处理的tile对应的3D gaussian的起始id和结束id
-	uint2 range = ranges[block.group_index().y * horizontal_blocks + block.group_index().x];			// 当前处理的tile对应的3D gaussian的起始id和结束id
-	const int rounds = ((range.y - range.x + BLOCK_SIZE - 1) / BLOCK_SIZE);								// 处理多少轮，每轮处理一个block_size的3D gaussian; 
+	uint2 range = ranges[block_id];																		// 当前处理的tile对应的3D gaussian的起始id和结束id
+	const int rounds = ((range.y - range.x + BLOCK_SIZE - 1) / BLOCK_SIZE);								// 处理多少轮，每轮处理一个block_size的3D gaussian;
 	int toDo = range.y - range.x;																		// 当前处理的tile对应的3D gaussian的个数
 
 	// Allocate storage for batches of collectively fetched data.
@@ -316,6 +389,7 @@ renderCUDA(
 	__shared__ float3 collected_xyz[BLOCK_SIZE];
 	__shared__ float4 collected_conic_opacity[BLOCK_SIZE];
 	__shared__ bool collected_inside[BLOCK_SIZE];
+	__shared__ float4 collected_ray_planes[MEDIAN ? BLOCK_SIZE : 1];
 
 	// Initialize helper variables
 	float T = 1.0f;
@@ -327,6 +401,10 @@ renderCUDA(
 	float D = 0;
 	float N[3] = { 0 };
 	float O[OBJECTS] = { 0 };	//rendered object
+
+	// Discrete median depth (euclidean t of the last Gaussian entered with
+	// T > 0.5); used only to centre the continuous median search bracket.
+	float mDepthinit = 0.0f;
 
 	// distortion loss
 	float dist1 = {0};
@@ -351,6 +429,8 @@ renderCUDA(
 			collected_xyz[block.thread_rank()] = points_xyz_view[coll_id];
 			collected_conic_opacity[block.thread_rank()] = conic_opacity[coll_id];
 			collected_inside[block.thread_rank()] = inside_gs[coll_id];
+			if (MEDIAN)
+				collected_ray_planes[block.thread_rank()] = ray_planes[coll_id];
 		}
 		block.sync();
 
@@ -433,11 +513,209 @@ renderCUDA(
 					N[ch] += index(normal, ch) * w;
 			}
 
+			if (MEDIAN)
+			{
+				// Discrete median initialisation: remember the ray-plane depth
+				// of the last Gaussian entered while the (pre-update)
+				// transmittance is still above 0.5.
+				const float4 rp = collected_ray_planes[j];
+				const float t_peak_i = rp.x * d.x + rp.y * d.y + rp.z;
+				mDepthinit = (T > 0.5f) ? t_peak_i : mDepthinit;
+			}
+
 			T = test_T;
 
 			// Keep track of last range entry to update this
 			// pixel.
 			last_contributor = contributor;
+		}
+	}
+
+	// -----------------------------------------------------------------------
+	// GGGS stochastic-solid continuous median depth.
+	//
+	// Solve T(t_med) = 0.5 for the smooth transmittance
+	//      T(t) = prod_i f_i(t)      (see ray_plane.h)
+	// by bracketing: MEDIAN_SPLIT_ITERATIONS rounds of an MEDIAN_SPLIT-way
+	// subdivision of [mDepthinit - R, mDepthinit + R], followed by one linear
+	// interpolation inside the final (tiny) bracket.  A last sweep evaluates
+	// dT/dt analytically at t_med; that slope is cached for the implicit
+	// differentiation performed by the backward pass.
+	//
+	// NOTE: unlike the main blending loop above, this pass does NOT apply the
+	// `depth <= NEAR_PLANE` rejection (which is based on the *precomputed*
+	// per-Gaussian normals), because the GGGS transmittance is defined purely
+	// in terms of the ray-plane parameterisation.  The two Gaussian sets can
+	// therefore differ for grazing-angle splats; `in_range` below uses the
+	// main-loop transmittance only as a conservative "is this ray opaque"
+	// pre-gate, the actual bracket test is done on T(t) itself.
+	// -----------------------------------------------------------------------
+	float t_med = 0.0f;
+	float dTdt = 0.0f;
+	bool median_ok = false;
+	if (MEDIAN)
+	{
+		// Block-wide maximum of last_contributor so that every thread of the
+		// tile walks the same (minimal) prefix of the sorted list.
+		__shared__ uint32_t s_block_max;
+		if (block.thread_rank() == 0)
+			s_block_max = 0;
+		block.sync();
+		atomicMax(&s_block_max, last_contributor);
+		block.sync();
+		const uint32_t max_contributor = s_block_max;
+		if (block.thread_rank() == 0)
+			max_contrib[block_id] = max_contributor;
+
+		const int m_rounds = ((int)max_contributor + BLOCK_SIZE - 1) / BLOCK_SIZE;
+
+		float depth_min = fmaxf(mDepthinit - MEDIAN_SAMPLE_RANGE, 0.f);
+		float depth_max = fmaxf(mDepthinit + MEDIAN_SAMPLE_RANGE, 0.f);
+		bool in_range = inside && (T <= MEDIAN_MIN_TRANSMITTANCE) && (last_contributor > 0);
+
+		float T_lo = 1.0f;
+		float T_hi = 1.0f;
+		float T_p[MEDIAN_SPLIT + 1];
+
+		for (int it = 0; it < MEDIAN_SPLIT_ITERATIONS; it++)
+		{
+			#pragma unroll
+			for (int s = 0; s <= MEDIAN_SPLIT; s++)
+				T_p[s] = 1.0f;
+
+			const float interval = (depth_max - depth_min) * (1.0f / (float)MEDIAN_SPLIT);
+
+			bool m_done = !in_range;
+			int m_toDo = (int)max_contributor;
+			uint32_t m_contrib = 0;
+			for (int i = 0; i < m_rounds; i++, m_toDo -= BLOCK_SIZE)
+			{
+				block.sync();
+				const int progress = i * BLOCK_SIZE + block.thread_rank();
+				if (progress < (int)max_contributor)
+				{
+					const int coll_id = point_list[range.x + progress];
+					collected_xy[block.thread_rank()] = points_xy_image[coll_id];
+					collected_conic_opacity[block.thread_rank()] = conic_opacity[coll_id];
+					collected_ray_planes[block.thread_rank()] = ray_planes[coll_id];
+				}
+				block.sync();
+
+				for (int j = 0; !m_done && j < min(BLOCK_SIZE, m_toDo); j++)
+				{
+					m_contrib++;
+					m_done = m_contrib >= last_contributor;
+
+					const float2 xy = collected_xy[j];
+					const float2 d = { xy.x - pixf.x, xy.y - pixf.y };
+					const float4 con_o = collected_conic_opacity[j];
+					const float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
+					if (power > 0.0f)
+						continue;
+					const float alpha = min(0.99f, con_o.w * exp(power));
+					if (alpha < 1.0f / 255.0f)
+						continue;
+
+					const float4 rp = collected_ray_planes[j];
+					const float t_peak = rp.x * d.x + rp.y * d.y + rp.z;
+					const float rsigma = rp.w;
+
+					#pragma unroll
+					for (int s = 0; s <= MEDIAN_SPLIT; s++)
+					{
+						const float ts = depth_min + interval * s;
+						T_p[s] *= stochasticSolidFactor(ts, t_peak, rsigma, alpha);
+					}
+				}
+			}
+
+			if (it == 0)
+			{
+				// T is monotonically decreasing, so a median only exists if the
+				// bracket actually straddles 0.5.
+				in_range = in_range && (T_p[0] >= 0.5f) && (T_p[MEDIAN_SPLIT] <= 0.5f);
+			}
+
+			// Pick the sub-interval that brackets 0.5 (== the last sample that
+			// is still >= 0.5).  Written as a fully unrolled select so that
+			// T_p never needs dynamic indexing and can stay in registers.
+			int start_id = 0;
+			T_lo = T_p[0];
+			T_hi = T_p[1];
+			#pragma unroll
+			for (int p = 1; p < MEDIAN_SPLIT; p++)
+			{
+				const bool take = (T_p[p] >= 0.5f);
+				T_lo = take ? T_p[p] : T_lo;
+				T_hi = take ? T_p[p + 1] : T_hi;
+				start_id = take ? p : start_id;
+			}
+
+			const float new_min = depth_min + (float)(start_id + 0) * interval;
+			const float new_max = depth_min + (float)(start_id + 1) * interval;
+			depth_min = new_min;
+			depth_max = new_max;
+		}
+
+		const float denom = T_lo - T_hi;
+		const float w_max = (denom > 0.0f) ? __saturatef((T_lo - 0.5f) / denom) : 0.0f;
+		t_med = in_range ? (w_max * depth_max + (1.0f - w_max) * depth_min) : 0.0f;
+
+		// --- analytic transmittance slope at t_med (for implicit diff) -----
+		// d/dt log f_i = -0.5 * Gt/(1 - Gt) * |delta| * rsigma, and T(t_med)=0.5
+		// => dT/dt = 0.5 * sum_i (d/dt log f_i) = sum_i -0.25 * ...
+		{
+			bool m_done = !in_range;
+			int m_toDo = (int)max_contributor;
+			uint32_t m_contrib = 0;
+			for (int i = 0; i < m_rounds; i++, m_toDo -= BLOCK_SIZE)
+			{
+				block.sync();
+				const int progress = i * BLOCK_SIZE + block.thread_rank();
+				if (progress < (int)max_contributor)
+				{
+					const int coll_id = point_list[range.x + progress];
+					collected_xy[block.thread_rank()] = points_xy_image[coll_id];
+					collected_conic_opacity[block.thread_rank()] = conic_opacity[coll_id];
+					collected_ray_planes[block.thread_rank()] = ray_planes[coll_id];
+				}
+				block.sync();
+
+				for (int j = 0; !m_done && j < min(BLOCK_SIZE, m_toDo); j++)
+				{
+					m_contrib++;
+					m_done = m_contrib >= last_contributor;
+
+					const float2 xy = collected_xy[j];
+					const float2 d = { xy.x - pixf.x, xy.y - pixf.y };
+					const float4 con_o = collected_conic_opacity[j];
+					const float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
+					if (power > 0.0f)
+						continue;
+					const float alpha = min(0.99f, con_o.w * exp(power));
+					if (alpha < 1.0f / 255.0f)
+						continue;
+
+					const float4 rp = collected_ray_planes[j];
+					const float t_peak = rp.x * d.x + rp.y * d.y + rp.z;
+					const float rsigma = rp.w;
+					if (rsigma <= 0.0f)
+						continue;	// hard step: contributes no slope
+
+					const float t_delta = (t_med - t_peak) * rsigma;
+					const float Gt = alpha * expf(-0.5f * t_delta * t_delta);	// <= 0.99
+					dTdt += -0.25f * Gt / (1.0f - Gt) * fabsf(t_delta) * rsigma;
+				}
+			}
+		}
+
+		// t_med == 0 is reserved for "invalid" (it is indistinguishable from an
+		// unwritten pixel), so reject the degenerate zero-width bracket too.
+		median_ok = in_range && (t_med > 0.0f) && (-dTdt > MEDIAN_MIN_SLOPE);
+		if (!median_ok)
+		{
+			t_med = 0.0f;
+			dTdt = 0.0f;
 		}
 	}
 
@@ -473,6 +751,14 @@ renderCUDA(
 		if (NUM_DEPTH2) {
 			out_color[DEPTH2_OFFSET * H * W + pix_id] = dist1;
 			out_color[(DEPTH2_OFFSET + 1) * H * W + pix_id] = dist2;
+		}
+		if (MEDIAN) {
+			// camera-z depth, same convention as out_color[DEPTH_OFFSET]
+			out_median_depth[pix_id] = median_ok ? (t_med * dir_z_cam) : 0.0f;
+			out_median_valid[pix_id] = median_ok ? 1.0f : 0.0f;
+			// cached for the backward pass (euclidean t and dT/dt at t_med)
+			median_t_buf[pix_id] = t_med;
+			median_dTdt_buf[pix_id] = dTdt;
 		}
 	}
 }
@@ -848,29 +1134,52 @@ void FORWARD::render(
 	const float* objects,
 	const float* dirs,
 	const float4* conic_opacity,
+	const float4* ray_planes,
+	const float focal_x, const float focal_y,
 	float* final_T,
 	uint32_t* n_contrib,
+	uint32_t* max_contrib,
 	const float* bg_color,
 	float* out_color,
-	const bool* inside)
+	float* out_median_depth,
+	float* out_median_valid,
+	float* median_t,
+	float* median_dTdt,
+	const bool* inside,
+	const bool return_median_depth)
 {
-	renderCUDA<NUM_CHANNELS, NUM_OBJECTS> << <grid, block >> > (
-		ranges,
-		point_list,
-		W, H,
-		means2D,
-		means3D,
-		colors,
-		depths,
-		normals,
-		objects,
-		dirs,
-		conic_opacity,
-		final_T,
-		n_contrib,
-		bg_color,
-		out_color,
-		inside);
+#define RENDER_CUDA_CALL(MEDIAN_FLAG)                                      \
+	renderCUDA<NUM_CHANNELS, NUM_OBJECTS, MEDIAN_FLAG> << <grid, block >> > ( \
+		ranges,                                                            \
+		point_list,                                                        \
+		W, H,                                                              \
+		means2D,                                                           \
+		means3D,                                                           \
+		colors,                                                            \
+		depths,                                                            \
+		normals,                                                           \
+		objects,                                                           \
+		dirs,                                                              \
+		conic_opacity,                                                     \
+		ray_planes,                                                        \
+		focal_x, focal_y,                                                  \
+		final_T,                                                           \
+		n_contrib,                                                         \
+		max_contrib,                                                       \
+		bg_color,                                                          \
+		out_color,                                                         \
+		out_median_depth,                                                  \
+		out_median_valid,                                                  \
+		median_t,                                                          \
+		median_dTdt,                                                       \
+		inside)
+
+	if (return_median_depth)
+		RENDER_CUDA_CALL(true);
+	else
+		RENDER_CUDA_CALL(false);
+
+#undef RENDER_CUDA_CALL
 }
 
 void FORWARD::count_gaussian(
@@ -970,6 +1279,7 @@ void FORWARD::preprocess(int P, int D, int M,
 	const int W, int H,
 	const float focal_x, float focal_y,
 	const float tan_fovx, float tan_fovy,
+	const float kernel_size,
 	int* radii,
 	float2* means2D,
 	float3* means3D_view,
@@ -977,6 +1287,8 @@ void FORWARD::preprocess(int P, int D, int M,
 	float* cov3Ds,
 	float* rgb,
 	float4* conic_opacity,
+	float* coefs,
+	float4* ray_planes,
 	const dim3 grid,
 	uint32_t* tiles_touched,
 	bool prefiltered)
@@ -992,12 +1304,13 @@ void FORWARD::preprocess(int P, int D, int M,
 		clamped,
 		cov3D_precomp,
 		colors_precomp,
-		viewmatrix, 
+		viewmatrix,
 		projmatrix,
 		cam_pos,
 		W, H,
 		tan_fovx, tan_fovy,
 		focal_x, focal_y,
+		kernel_size,
 		radii,
 		means2D,
 		means3D_view,
@@ -1005,6 +1318,8 @@ void FORWARD::preprocess(int P, int D, int M,
 		cov3Ds,
 		rgb,
 		conic_opacity,
+		coefs,
+		ray_planes,
 		grid,
 		tiles_touched,
 		prefiltered

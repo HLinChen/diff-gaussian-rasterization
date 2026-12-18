@@ -167,6 +167,9 @@ CudaRasterizer::GeometryState CudaRasterizer::GeometryState::fromChunk(char*& ch
 	cub::DeviceScan::InclusiveSum(nullptr, geom.scan_size, geom.tiles_touched, geom.tiles_touched, P);
 	obtain(chunk, geom.scanning_space, geom.scan_size, 128);
 	obtain(chunk, geom.point_offsets, P, 128);
+	// Appended last on purpose: every field above keeps its original offset.
+	obtain(chunk, geom.coefs, P, 128);
+	obtain(chunk, geom.ray_planes, P, 128);
 	return geom;
 }
 
@@ -176,6 +179,12 @@ CudaRasterizer::ImageState CudaRasterizer::ImageState::fromChunk(char*& chunk, s
 	obtain(chunk, img.accum_alpha, N, 128);
 	obtain(chunk, img.n_contrib, N, 128);
 	obtain(chunk, img.ranges, N, 128);
+	// Appended last on purpose: every field above keeps its original offset.
+	// N == width*height >= number of tiles, so max_contrib is over-allocated
+	// (same convention already used by `ranges`).
+	obtain(chunk, img.max_contrib, N, 128);
+	obtain(chunk, img.median_t, N, 128);
+	obtain(chunk, img.median_dTdt, N, 128);
 	return img;
 }
 
@@ -218,10 +227,14 @@ int CudaRasterizer::Rasterizer::forward(
 	const float* dirs,
 	const float* cam_pos,
 	const float tan_fovx, float tan_fovy,
+	const float kernel_size,
 	const bool prefiltered,
 	float* out_color,
+	float* out_median_depth,
+	float* out_median_valid,
 	int* radii,
 	const bool* inside,
+	const bool return_median_depth,
 	bool debug)
 {
 	const float focal_y = height / (2.0f * tan_fovy);
@@ -266,6 +279,7 @@ int CudaRasterizer::Rasterizer::forward(
 		width, height,
 		focal_x, focal_y,
 		tan_fovx, tan_fovy,
+		kernel_size,
 		radii,
 		geomState.means2D,
 		geomState.means3D,
@@ -273,6 +287,8 @@ int CudaRasterizer::Rasterizer::forward(
 		geomState.cov3D,
 		geomState.rgb,
 		geomState.conic_opacity,
+		geomState.coefs,
+		return_median_depth ? geomState.ray_planes : nullptr,
 		tile_grid,
 		geomState.tiles_touched,
 		prefiltered
@@ -290,7 +306,7 @@ int CudaRasterizer::Rasterizer::forward(
 	char* binning_chunkptr = binningBuffer(binning_chunk_size);
 	BinningState binningState = BinningState::fromChunk(binning_chunkptr, num_rendered);
 
-	// For each instance to be rendered, produce adequate [ tile | depth ] key 
+	// For each instance to be rendered, produce adequate [ tile | depth ] key
 	// and corresponding dublicated Gaussian indices to be sorted
 	duplicateWithKeys << <(P + 255) / 256, 256 >> > (
 		P,
@@ -314,6 +330,8 @@ int CudaRasterizer::Rasterizer::forward(
 		num_rendered, 0, 32 + bit), debug)
 
 	CHECK_CUDA(cudaMemset(imgState.ranges, 0, tile_grid.x * tile_grid.y * sizeof(uint2)), debug);
+	if (return_median_depth)
+		CHECK_CUDA(cudaMemset(imgState.max_contrib, 0, tile_grid.x * tile_grid.y * sizeof(uint32_t)), debug);
 
 	// Identify start and end of per-tile workloads in sorted list
 	if (num_rendered > 0)
@@ -338,11 +356,19 @@ int CudaRasterizer::Rasterizer::forward(
 		sh_objs,
 		dirs,
 		geomState.conic_opacity,
+		geomState.ray_planes,
+		focal_x, focal_y,
 		imgState.accum_alpha,
 		imgState.n_contrib,
+		imgState.max_contrib,
 		background,
 		out_color,
-		inside), debug);
+		out_median_depth,
+		out_median_valid,
+		imgState.median_t,
+		imgState.median_dTdt,
+		inside,
+		return_median_depth), debug);
 
 	return num_rendered;
 }
@@ -369,11 +395,14 @@ void CudaRasterizer::Rasterizer::backward(
 	const float* dirs,
 	const float* campos,
 	const float tan_fovx, float tan_fovy,
+	const float kernel_size,
 	const int* radii,
 	char* geom_buffer,
 	char* binning_buffer,
 	char* img_buffer,
 	const float* dL_dpix,
+	const float* median_valid,
+	const float* dL_dmedian_depth,
 	float* dL_dmean2D,
 	float* dL_dmean2D_densify,
 	float* dL_dconic,
@@ -388,7 +417,10 @@ void CudaRasterizer::Rasterizer::backward(
 	float* dL_dsh,
 	float* dL_dscale,
 	float* dL_drot,
+	float* dL_dray_planes,
 	const bool* inside,
+	const bool return_median_depth,
+	const bool median_depth_opacity_grad,
 	bool debug)
 {
 	GeometryState geomState = GeometryState::fromChunk(geom_buffer, P);
@@ -442,7 +474,19 @@ void CudaRasterizer::Rasterizer::backward(
 		dL_ddepth,
 		dL_dnormal,
 		dL_dobjects,
-		inside), debug)
+		inside,
+		geomState.ray_planes,
+		geomState.coefs,
+		focal_x, focal_y,
+		imgState.max_contrib,
+		imgState.median_t,
+		imgState.median_dTdt,
+		median_valid,
+		dL_dmedian_depth,
+		(float4*)dL_dray_planes,
+		kernel_size,
+		return_median_depth,
+		median_depth_opacity_grad), debug)
 
 	// Take care of the rest of preprocessing. Was the precomputed covariance
 	// given to us or a scales/rot pair? If precomputed, pass that. If not,
@@ -472,7 +516,12 @@ void CudaRasterizer::Rasterizer::backward(
 		dL_dcov3D,
 		dL_dsh,
 		(glm::vec3*)dL_dscale,
-		(glm::vec4*)dL_drot), debug)
+		(glm::vec4*)dL_drot,
+		geomState.conic_opacity,
+		geomState.coefs,
+		kernel_size,
+		(const float4*)dL_dray_planes,
+		return_median_depth), debug)
 }
 
 
@@ -548,6 +597,7 @@ int CudaRasterizer::Rasterizer::forwardCount(
 		width, height,
 		focal_x, focal_y,
 		tan_fovx, tan_fovy,
+		0.0f,					// kernel_size: legacy behaviour for the f_count paths
 		radii,
 		geomState.means2D,
 		geomState.means3D,
@@ -555,6 +605,8 @@ int CudaRasterizer::Rasterizer::forwardCount(
 		geomState.cov3D,
 		geomState.rgb,
 		geomState.conic_opacity,
+		geomState.coefs,
+		nullptr,				// ray_planes: median depth not used here
 		tile_grid,
 		geomState.tiles_touched,
 		prefiltered
@@ -698,6 +750,7 @@ int CudaRasterizer::Rasterizer::forwardVisi(
 		width, height,
 		focal_x, focal_y,
 		tan_fovx, tan_fovy,
+		0.0f,					// kernel_size: legacy behaviour for the f_count paths
 		radii,
 		geomState.means2D,
 		geomState.means3D,
@@ -705,6 +758,8 @@ int CudaRasterizer::Rasterizer::forwardVisi(
 		geomState.cov3D,
 		geomState.rgb,
 		geomState.conic_opacity,
+		geomState.coefs,
+		nullptr,				// ray_planes: median depth not used here
 		tile_grid,
 		geomState.tiles_touched,
 		prefiltered
@@ -845,6 +900,7 @@ int CudaRasterizer::Rasterizer::forwardVisiAcc(
 		width, height,
 		focal_x, focal_y,
 		tan_fovx, tan_fovy,
+		0.0f,					// kernel_size: legacy behaviour for the f_count paths
 		radii,
 		geomState.means2D,
 		geomState.means3D,
@@ -852,6 +908,8 @@ int CudaRasterizer::Rasterizer::forwardVisiAcc(
 		geomState.cov3D,
 		geomState.rgb,
 		geomState.conic_opacity,
+		geomState.coefs,
+		nullptr,				// ray_planes: median depth not used here
 		tile_grid,
 		geomState.tiles_touched,
 		prefiltered

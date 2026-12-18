@@ -37,6 +37,7 @@ namespace FORWARD
 		const int W, int H,
 		const float focal_x, float focal_y,
 		const float tan_fovx, float tan_fovy,
+		const float kernel_size,
 		int* radii,
 		float2* points_xy_image,
 		float3* points_xyz_view,
@@ -44,6 +45,8 @@ namespace FORWARD
 		float* cov3Ds,
 		float* colors,
 		float4* conic_opacity,
+		float* coefs,
+		float4* ray_planes,
 		const dim3 grid,
 		uint32_t* tiles_touched,
 		bool prefiltered);
@@ -62,11 +65,19 @@ namespace FORWARD
 		const float* obj_features,
 		const float* dirs,
 		const float4* conic_opacity,
+		const float4* ray_planes,
+		const float focal_x, const float focal_y,
 		float* final_T,
 		uint32_t* n_contrib,
+		uint32_t* max_contrib,
 		const float* bg_color,
 		float* out_color,
-		const bool* inside);
+		float* out_median_depth,
+		float* out_median_valid,
+		float* median_t,
+		float* median_dTdt,
+		const bool* inside,
+		const bool return_median_depth);
 
 	// 
 

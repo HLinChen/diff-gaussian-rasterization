@@ -15,9 +15,11 @@
 #include <tuple>
 #include <string>
 	
-// std::tuple<int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
-// std::tuple<int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
-std::tuple<int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+// (rendered, outmap, radii, geomBuffer, binningBuffer, imgBuffer,
+//  median_depth, median_valid)
+// `median_depth` / `median_valid` are [1, H, W] float32 when
+// `return_median_depth` is true and empty (numel == 0) otherwise.
+std::tuple<int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 RasterizeGaussiansCUDA(
 	const torch::Tensor& background,
 	const torch::Tensor& means3D,
@@ -32,7 +34,7 @@ RasterizeGaussiansCUDA(
 	const torch::Tensor& viewmatrix,
 	const torch::Tensor& projmatrix,
 	const torch::Tensor& dirs,
-	const float tan_fovx, 
+	const float tan_fovx,
 	const float tan_fovy,
     const int image_height,
     const int image_width,
@@ -41,7 +43,9 @@ RasterizeGaussiansCUDA(
 	const torch::Tensor& campos,
 	const bool prefiltered,
 	const torch::Tensor& inside,
-	const bool debug);
+	const bool debug,
+	const bool return_median_depth,
+	const float kernel_size);
 
 std::tuple<torch::Tensor, torch::Tensor, int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 CountGaussiansCUDA(
@@ -144,8 +148,13 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 	const torch::Tensor& alpha,
 	const torch::Tensor& depth,
 	const torch::Tensor& inside,
-	const bool debug);
-		
+	const bool debug,
+	const torch::Tensor& median_valid,
+	const torch::Tensor& dL_dout_median_depth,
+	const bool return_median_depth,
+	const bool median_depth_opacity_grad,
+	const float kernel_size);
+
 torch::Tensor markVisible(
 		torch::Tensor& means3D,
 		torch::Tensor& viewmatrix,

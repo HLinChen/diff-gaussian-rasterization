@@ -50,10 +50,14 @@ namespace CudaRasterizer
 			const float* dirs,
 			const float* cam_pos,
 			const float tan_fovx, float tan_fovy,
+			const float kernel_size,
 			const bool prefiltered,
 			float* out_color,
+			float* out_median_depth,
+			float* out_median_valid,
 			int* radii = nullptr,
 			const bool* inside = nullptr,
+			const bool return_median_depth = false,
 			bool debug = false);
 
 		// overload forward 
@@ -154,11 +158,14 @@ namespace CudaRasterizer
 			const float* dirs,
 			const float* campos,
 			const float tan_fovx, float tan_fovy,
+			const float kernel_size,
 			const int* radii,
 			char* geom_buffer,
 			char* binning_buffer,
 			char* image_buffer,
 			const float* dL_dpix,
+			const float* median_valid,
+			const float* dL_dmedian_depth,
 			float* dL_dmean2D,
 			float* dL_dmean2D_densify,
 			float* dL_dconic,
@@ -173,7 +180,10 @@ namespace CudaRasterizer
 			float* dL_dsh,
 			float* dL_dscale,
 			float* dL_drot,
+			float* dL_dray_planes,
 			const bool* inside,
+			const bool return_median_depth,
+			const bool median_depth_opacity_grad,
 			bool debug);
 	};
 };

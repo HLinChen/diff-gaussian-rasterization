@@ -41,6 +41,13 @@ namespace CudaRasterizer
 		float* normal;
 		uint32_t* point_offsets;
 		uint32_t* tiles_touched;
+		// --- appended for GGGS median depth / Mip-Splatting (keeps the byte
+		// --- offsets of every pre-existing field unchanged) ---------------
+		// Mip-Splatting opacity compensation factor (== 1.0f when kernel_size
+		// is 0, which is the default).
+		float* coefs;
+		// GGGS ray parameterisation { px, py, tc, rsigma } per Gaussian.
+		float4* ray_planes;
 
 		static GeometryState fromChunk(char*& chunk, size_t P);
 	};
@@ -50,6 +57,15 @@ namespace CudaRasterizer
 		uint2* ranges;
 		uint32_t* n_contrib;
 		float* accum_alpha;
+		// --- appended for GGGS median depth -------------------------------
+		// Per-TILE maximum of n_contrib (only the first grid.x*grid.y entries
+		// are used), lets the backward walk the same prefix as the forward.
+		uint32_t* max_contrib;
+		// Per-pixel euclidean median ray parameter t_med and the analytic
+		// transmittance slope dT/dt at t_med (cached by the forward so that the
+		// backward does not have to re-derive it).
+		float* median_t;
+		float* median_dTdt;
 
 		static ImageState fromChunk(char*& chunk, size_t N);
 	};

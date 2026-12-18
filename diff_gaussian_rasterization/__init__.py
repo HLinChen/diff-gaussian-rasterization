@@ -138,6 +138,7 @@ class _RasterizeGaussians(torch.autograd.Function):
             raster_settings.debug
         )
         gaussians_count, important_score, num_rendered, outmap, radii, geomBuffer, binningBuffer, imgBuffer = None, None, None, None, None, None, None, None
+        median_depth, median_valid = None, None
         # Invoke C++/CUDA rasterizer
         # TODO(Kevin): pass the count in, but the output include a count list 
         if raster_settings.f_count == 1:
@@ -206,28 +207,34 @@ class _RasterizeGaussians(torch.autograd.Function):
                 raster_settings.campos,
                 raster_settings.prefiltered,
                 inside,
-                raster_settings.debug
+                raster_settings.debug,
+                raster_settings.return_median_depth,
+                raster_settings.kernel_size,
             )
             if raster_settings.debug:
                 cpu_args = cpu_deep_copy_tuple(args) # Copy them before they can be corrupted
                 try:
-                    num_rendered, outmap, radii, geomBuffer, binningBuffer, imgBuffer = _C.rasterize_gaussians(*args)
+                    num_rendered, outmap, radii, geomBuffer, binningBuffer, imgBuffer, median_depth, median_valid = _C.rasterize_gaussians(*args)
                 except Exception as ex:
                     torch.save(cpu_args, "snapshot_fw.dump")
                     print("\nAn error occured in forward. Please forward snapshot_fw.dump for debugging.")
                     raise ex
             else:
-                num_rendered, outmap, radii, geomBuffer, binningBuffer, imgBuffer = _C.rasterize_gaussians(*args)
+                num_rendered, outmap, radii, geomBuffer, binningBuffer, imgBuffer, median_depth, median_valid = _C.rasterize_gaussians(*args)
         # Keep relevant tensors for backward
         ctx.raster_settings = raster_settings
         ctx.num_rendered = num_rendered
         depth, alpha = outmap[3:4], outmap[7:8]
-        ctx.save_for_backward(colors_precomp, normals_precomp, semantics_precomp, means3D, scales, rotations, cov3Ds_precomp, radii, sh, geomBuffer, binningBuffer, imgBuffer, alpha, depth, dirs, inside)
-        
+        ctx.save_for_backward(colors_precomp, normals_precomp, semantics_precomp, means3D, scales, rotations, cov3Ds_precomp, radii, sh, geomBuffer, binningBuffer, imgBuffer, alpha, depth, dirs, inside, median_valid)
+
         if raster_settings.f_count == 1:
-            return gaussians_count, important_score, color, radii 
+            return gaussians_count, important_score, color, radii
         elif raster_settings.f_count == 2:
             return gaussians_count, important_score, color, radii
+        if raster_settings.return_median_depth:
+            # median_valid is a 0/1 mask, it carries no gradient.
+            ctx.mark_non_differentiable(median_valid)
+            return outmap, radii, median_depth, median_valid
         return outmap, radii
 
     @staticmethod
@@ -390,32 +397,42 @@ class _RasterizeGaussians(torch.autograd.Function):
     @staticmethod
     # def backward(ctx, grad_color, grad_radii, grad_depth, grad_depth_var, grad_median_depth, grad_normal, grad_semantics, grad_alpha):
     # def backward(ctx, grad_color, grad_radii, grad_depth, grad_normal, grad_semantics, grad_alpha):
-    def backward(ctx, grad_color, _):
+    # forward returns (outmap, radii) or, when return_median_depth is set,
+    # (outmap, radii, median_depth, median_valid) -- hence the *rest.
+    def backward(ctx, grad_color, _, *rest):
 
         # Restore necessary values from context
         num_rendered = ctx.num_rendered
         raster_settings = ctx.raster_settings
-        colors_precomp, normals_precomp, semantics_precomp, means3D, scales, rotations, cov3Ds_precomp, radii, sh, geomBuffer, binningBuffer, imgBuffer, alpha, depth, dirs, inside = ctx.saved_tensors
+        colors_precomp, normals_precomp, semantics_precomp, means3D, scales, rotations, cov3Ds_precomp, radii, sh, geomBuffer, binningBuffer, imgBuffer, alpha, depth, dirs, inside, median_valid = ctx.saved_tensors
+
+        grad_median_depth = rest[0] if len(rest) > 0 else None
+        if raster_settings.return_median_depth and grad_median_depth is not None:
+            grad_median_depth = grad_median_depth.contiguous()
+        else:
+            # No upstream gradient for the median depth -> skip that path
+            # entirely (the CUDA side keys off an empty tensor).
+            grad_median_depth = torch.Tensor([])
 
         # Restructure args as C++ method expects them
         args = (raster_settings.bg,
-                means3D, 
-                radii, 
-                colors_precomp, 
+                means3D,
+                radii,
+                colors_precomp,
                 normals_precomp,
                 semantics_precomp,
-                scales, 
-                rotations, 
-                raster_settings.scale_modifier, 
-                cov3Ds_precomp, 
-                raster_settings.viewmatrix, 
-                raster_settings.projmatrix, 
+                scales,
+                rotations,
+                raster_settings.scale_modifier,
+                cov3Ds_precomp,
+                raster_settings.viewmatrix,
+                raster_settings.projmatrix,
                 dirs,
-                raster_settings.tanfovx, 
-                raster_settings.tanfovy, 
+                raster_settings.tanfovx,
+                raster_settings.tanfovy,
                 grad_color,
-                sh, 
-                raster_settings.sh_degree, 
+                sh,
+                raster_settings.sh_degree,
                 raster_settings.campos,
                 geomBuffer,
                 num_rendered,
@@ -424,7 +441,12 @@ class _RasterizeGaussians(torch.autograd.Function):
                 alpha,
                 depth,
                 inside,
-                raster_settings.debug)
+                raster_settings.debug,
+                median_valid,
+                grad_median_depth,
+                raster_settings.return_median_depth,
+                raster_settings.median_depth_opacity_grad,
+                raster_settings.kernel_size)
 
         # Compute gradients for relevant tensors by invoking backward method
         if raster_settings.debug:
@@ -472,6 +494,16 @@ class GaussianRasterizationSettings(NamedTuple):
     prefiltered : bool
     debug : bool
     f_count : int
+    # --- GGGS (Stochastic Solids) continuous median depth ------------------
+    # When True, GaussianRasterizer.forward additionally returns
+    # (median_depth, median_valid), both float32 [1, H, W].  median_depth is in
+    # camera-z units, matching the outmap[3:4] convention.
+    return_median_depth : bool = False
+    # When False (default), dL/d(median_depth) is NOT accumulated into
+    # grad_opacities.  It never touches grad_means2D / grad_means2D_densify.
+    median_depth_opacity_grad : bool = False
+    # Mip-Splatting 2D low-pass dilation; 0.0 keeps the legacy +0.3 filter.
+    kernel_size : float = 0.0
 
 class GaussianRasterizer(nn.Module):
     def __init__(self, raster_settings):

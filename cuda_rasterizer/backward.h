@@ -48,7 +48,20 @@ namespace BACKWARD
 		float* dL_ddepths,
 		float* dL_dnormals,
 		float* dL_dobjects,
-		const bool* inside);
+		const bool* inside,
+		// --- GGGS continuous median depth ---------------------------------
+		const float4* ray_planes,
+		const float* coefs,
+		const float focal_x, const float focal_y,
+		const uint32_t* max_contrib,
+		const float* median_t,
+		const float* median_dTdt,
+		const float* median_valid,
+		const float* dL_dmedian_depth,
+		float4* dL_dray_planes,
+		const float kernel_size,
+		const bool return_median_depth,
+		const bool median_depth_opacity_grad);
 
 	void preprocess(
 		int P, int D, int M,
@@ -75,7 +88,13 @@ namespace BACKWARD
 		float* dL_dcov3D,
 		float* dL_dsh,
 		glm::vec3* dL_dscale,
-		glm::vec4* dL_drot);
+		glm::vec4* dL_drot,
+		// --- GGGS continuous median depth / Mip-Splatting ------------------
+		const float4* conic_opacity,
+		const float* coefs,
+		const float kernel_size,
+		const float4* dL_dray_planes,
+		const bool return_median_depth);
 }
 
 #endif

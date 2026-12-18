@@ -44,9 +44,7 @@ inline void gpuAssert(cudaError_t code, const char *file, int line, bool abort=t
 }
 
 
-// std::tuple<int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
-// std::tuple<int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
-std::tuple<int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+std::tuple<int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 RasterizeGaussiansCUDA(
 	const torch::Tensor& background,
 	const torch::Tensor& means3D,
@@ -70,12 +68,14 @@ RasterizeGaussiansCUDA(
 	const torch::Tensor& campos,
 	const bool prefiltered,
 	const torch::Tensor& inside,
-	const bool debug)
+	const bool debug,
+	const bool return_median_depth,
+	const float kernel_size)
 {
   if (means3D.ndimension() != 2 || means3D.size(1) != 3) {
     AT_ERROR("means3D must have dimensions (num_points, 3)");
   }
-  
+
   const int P = means3D.size(0);
   const int H = image_height;
   const int W = image_width;
@@ -84,6 +84,13 @@ RasterizeGaussiansCUDA(
   auto float_opts = means3D.options().dtype(torch::kFloat32);
 
   torch::Tensor out_color = torch::full({OUTPUT_CHANNELS, H, W}, 0.0, float_opts);
+  // GGGS continuous median depth (camera-z, same convention as out_color[3:4])
+  // and its validity mask.  Allocated empty when not requested so that the
+  // default path costs nothing.
+  torch::Tensor out_median_depth = return_median_depth
+      ? torch::full({1, H, W}, 0.0, float_opts) : torch::empty({0}, float_opts);
+  torch::Tensor out_median_valid = return_median_depth
+      ? torch::full({1, H, W}, 0.0, float_opts) : torch::empty({0}, float_opts);
 //   torch::Tensor out_color = torch::full({NUM_CHANNELS, H, W}, 0.0, float_opts);
 //   torch::Tensor out_depth = torch::full({1, H, W}, 0.0, float_opts);
 // //   torch::Tensor out_depth_var = torch::full({1, H, W}, 0.0, float_opts);
@@ -134,21 +141,17 @@ RasterizeGaussiansCUDA(
 		campos.contiguous().data<float>(),
 		tan_fovx,
 		tan_fovy,
+		kernel_size,
 		prefiltered,
 		out_color.contiguous().data<float>(),
-		// out_depth.contiguous().data<float>(),
-		// // out_depth_var.contiguous().data<float>(),
-		// // out_median_depth.contiguous().data<float>(),
-		// out_normal.contiguous().data<float>(),
-		// out_objects.contiguous().data<float>(),
-		// out_alpha.contiguous().data<float>(),
+		return_median_depth ? out_median_depth.contiguous().data<float>() : nullptr,
+		return_median_depth ? out_median_valid.contiguous().data<float>() : nullptr,
 		radii.contiguous().data<int>(),
 		inside.contiguous().data<bool>(),
+		return_median_depth,
 		debug);
   }
-//   return std::make_tuple(rendered, out_color, out_depth, out_depth_var, out_median_depth, out_normal, out_objects, out_alpha, radii, geomBuffer, binningBuffer, imgBuffer);
-//   return std::make_tuple(rendered, out_color, out_depth, out_normal, out_objects, out_alpha, radii, geomBuffer, binningBuffer, imgBuffer);
-  return std::make_tuple(rendered, out_color, radii, geomBuffer, binningBuffer, imgBuffer);
+  return std::make_tuple(rendered, out_color, radii, geomBuffer, binningBuffer, imgBuffer, out_median_depth, out_median_valid);
 }
 
 //CountGaussian_cuda split 
@@ -448,11 +451,22 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 	const torch::Tensor& alpha,
 	const torch::Tensor& depth,
 	const torch::Tensor& inside,
-	const bool debug) 
+	const bool debug,
+	const torch::Tensor& median_valid,
+	const torch::Tensor& dL_dout_median_depth,
+	const bool return_median_depth,
+	const bool median_depth_opacity_grad,
+	const float kernel_size)
 {
   const int P = means3D.size(0);
   const int H = dL_dout_color.size(1);
   const int W = dL_dout_color.size(2);
+
+  // Only run the median-depth backward when the forward actually produced a
+  // median AND an upstream gradient for it exists.
+  const bool do_median = return_median_depth
+      && median_valid.numel() > 0
+      && dL_dout_median_depth.numel() > 0;
   
   int M = 0;
   if(sh.size(0) != 0)
@@ -474,9 +488,14 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
   torch::Tensor dL_dsh = torch::zeros({P, M, 3}, means3D.options());
   torch::Tensor dL_dscales = torch::zeros({P, 3}, means3D.options());
   torch::Tensor dL_drotations = torch::zeros({P, 4}, means3D.options());
-  
+  // Internal scratch: dL/d(ray_plane) = dL/d{px, py, tc, rsigma}.  Folded into
+  // dL_dmeans3D / dL_dcov3D (-> dL_dscales / dL_drotations) by
+  // BACKWARD::preprocess; never returned to Python.
+  torch::Tensor dL_dray_planes = do_median
+      ? torch::zeros({P, 4}, means3D.options()) : torch::empty({0}, means3D.options());
+
   if(P != 0)
-  {  
+  {
 	  CudaRasterizer::Rasterizer::backward(P, degree, M, R,
 	  background.contiguous().data<float>(),
 	  W, H, 
@@ -497,16 +516,14 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 	  campos.contiguous().data<float>(),
 	  tan_fovx,
 	  tan_fovy,
+	  kernel_size,
 	  radii.contiguous().data<int>(),
 	  reinterpret_cast<char*>(geomBuffer.contiguous().data_ptr()),
 	  reinterpret_cast<char*>(binningBuffer.contiguous().data_ptr()),
 	  reinterpret_cast<char*>(imageBuffer.contiguous().data_ptr()),
 	  dL_dout_color.contiguous().data<float>(),
-	//   dL_dout_depth.contiguous().data<float>(),
-	// //   dL_dout_median_depth.contiguous().data<float>(),
-	//   dL_dout_normal.contiguous().data<float>(),
-	//   dL_dout_objects.contiguous().data<float>(),
-	//   dL_dout_alpha.contiguous().data<float>(),
+	  do_median ? median_valid.contiguous().data<float>() : nullptr,
+	  do_median ? dL_dout_median_depth.contiguous().data<float>() : nullptr,
 	  dL_dmeans2D.contiguous().data<float>(),
 	  dL_dmeans2D_densify.contiguous().data<float>(),
 	  dL_dconic.contiguous().data<float>(),  
@@ -521,7 +538,10 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 	  dL_dsh.contiguous().data<float>(),
 	  dL_dscales.contiguous().data<float>(),
 	  dL_drotations.contiguous().data<float>(),
+	  do_median ? dL_dray_planes.contiguous().data<float>() : nullptr,
 	  inside.contiguous().data<bool>(),
+	  do_median,
+	  median_depth_opacity_grad,
 	  debug);
   }
 
