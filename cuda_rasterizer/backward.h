@@ -63,7 +63,11 @@ namespace BACKWARD
 		const float kernel_size,
 		const bool return_median_depth,
 		const bool median_depth_opacity_grad,
-		const bool median_depth_densify_grad);
+		const bool median_depth_densify_grad,
+		// --- GGGS analytic ray-plane normal -------------------------------
+		const float3* ray_plane_normals,
+		float3* dL_dray_plane_normals,
+		const bool use_analytic_normal);
 
 	void preprocess(
 		int P, int D, int M,
@@ -96,7 +100,10 @@ namespace BACKWARD
 		const float* coefs,
 		const float kernel_size,
 		const float4* dL_dray_planes,
-		const bool return_median_depth);
+		const bool return_median_depth,
+		// --- GGGS analytic ray-plane normal -------------------------------
+		const float3* dL_dray_plane_normals,
+		const bool use_analytic_normal);
 }
 
 #endif

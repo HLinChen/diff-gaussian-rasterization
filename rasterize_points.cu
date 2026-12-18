@@ -70,7 +70,8 @@ RasterizeGaussiansCUDA(
 	const torch::Tensor& inside,
 	const bool debug,
 	const bool return_median_depth,
-	const float kernel_size)
+	const float kernel_size,
+	const bool use_analytic_normal)
 {
   if (means3D.ndimension() != 2 || means3D.size(1) != 3) {
     AT_ERROR("means3D must have dimensions (num_points, 3)");
@@ -149,6 +150,7 @@ RasterizeGaussiansCUDA(
 		radii.contiguous().data<int>(),
 		inside.contiguous().data<bool>(),
 		return_median_depth,
+		use_analytic_normal,
 		debug);
   }
   return std::make_tuple(rendered, out_color, radii, geomBuffer, binningBuffer, imgBuffer, out_median_depth, out_median_valid);
@@ -457,7 +459,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 	const bool return_median_depth,
 	const bool median_depth_opacity_grad,
 	const bool median_depth_densify_grad,
-	const float kernel_size)
+	const float kernel_size,
+	const bool use_analytic_normal)
 {
   const int P = means3D.size(0);
   const int H = dL_dout_color.size(1);
@@ -494,6 +497,11 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
   // BACKWARD::preprocess; never returned to Python.
   torch::Tensor dL_dray_planes = do_median
       ? torch::zeros({P, 4}, means3D.options()) : torch::empty({0}, means3D.options());
+  // Internal scratch: dL/d(analytic ray-plane normal).  Folded into
+  // dL_dmeans3D / dL_dcov3D (-> dL_dscales / dL_drotations) by
+  // BACKWARD::preprocess; never returned to Python.
+  torch::Tensor dL_dray_plane_normals = use_analytic_normal
+      ? torch::zeros({P, 3}, means3D.options()) : torch::empty({0}, means3D.options());
 
   if(P != 0)
   {
@@ -540,10 +548,12 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 	  dL_dscales.contiguous().data<float>(),
 	  dL_drotations.contiguous().data<float>(),
 	  do_median ? dL_dray_planes.contiguous().data<float>() : nullptr,
+	  use_analytic_normal ? dL_dray_plane_normals.contiguous().data<float>() : nullptr,
 	  inside.contiguous().data<bool>(),
 	  do_median,
 	  median_depth_opacity_grad,
 	  do_median && median_depth_densify_grad,
+	  use_analytic_normal,
 	  debug);
   }
 

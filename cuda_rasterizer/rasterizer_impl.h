@@ -49,6 +49,10 @@ namespace CudaRasterizer
 		float* coefs;
 		// GGGS ray parameterisation { px, py, tc, rsigma } per Gaussian.
 		float4* ray_planes;
+		// GGGS analytic ray-plane normal per Gaussian (CAMERA space, unit
+		// length, camera facing - see ray_plane.h::computeRayPlane).  Only
+		// written when `use_analytic_normal` is set.
+		float3* ray_plane_normals;
 
 		static GeometryState fromChunk(char*& chunk, size_t P);
 	};

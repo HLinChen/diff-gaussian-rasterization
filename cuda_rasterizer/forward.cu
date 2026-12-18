@@ -107,6 +107,7 @@ __global__ void preprocessCUDA(int P, int D, int M,
 	float4* conic_opacity,
 	float* coefs,
 	float4* ray_planes,
+	float3* ray_plane_normals,
 	const dim3 grid,
 	uint32_t* tiles_touched,
 	bool prefiltered)
@@ -180,19 +181,25 @@ __global__ void preprocessCUDA(int P, int D, int M,
 		rgb[idx * C + 2] = result.z;
 	}
 
-	// GGGS stochastic-solid ray parameterisation (only needed for the optional
-	// continuous median depth; `ray_planes == nullptr` keeps this free).
-	if (ray_planes != nullptr)
+	// GGGS stochastic-solid ray parameterisation (needed for the optional
+	// continuous median depth and/or the optional analytic ray-plane normal;
+	// both pointers null keeps this free).
+	if (ray_planes != nullptr || ray_plane_normals != nullptr)
 	{
-		float4 ray_plane;
+		float4 ray_plane = { 0.f, 0.f, 0.f, 0.f };
+		float3 ray_normal = { 0.f, 0.f, 0.f };
 		computeRayPlane(
 			p_orig, focal_x, focal_y, tan_fovx, tan_fovy,
 			cov3D, viewmatrix,
 			(scales != nullptr && rotations != nullptr) ? (const glm::vec3*)(scales + idx) : nullptr,
 			(scales != nullptr && rotations != nullptr) ? (const glm::vec4*)(rotations + idx) : nullptr,
 			scale_modifier,
-			ray_plane);
-		ray_planes[idx] = ray_plane;
+			ray_plane,
+			(ray_plane_normals != nullptr) ? &ray_normal : nullptr);
+		if (ray_planes != nullptr)
+			ray_planes[idx] = ray_plane;
+		if (ray_plane_normals != nullptr)
+			ray_plane_normals[idx] = ray_normal;
 	}
 
 	// Store some useful helper data for the next steps.
@@ -211,7 +218,7 @@ __global__ void preprocessCUDA(int P, int D, int M,
 // Main rasterization method. Collaboratively works on one tile per
 // block, each thread treats one pixel. Alternates between fetching 
 // and rasterizing data.
-template <uint32_t CHANNELS, uint32_t OBJECTS, bool MEDIAN>
+template <uint32_t CHANNELS, uint32_t OBJECTS, bool MEDIAN, bool ANALYTIC_NORMAL>
 __global__ void __launch_bounds__(BLOCK_X * BLOCK_Y)
 renderCUDA(
 	const uint2* __restrict__ ranges,
@@ -226,6 +233,7 @@ renderCUDA(
 	const float* __restrict__ dirs,
 	const float4* __restrict__ conic_opacity,
 	const float4* __restrict__ ray_planes,
+	const float3* __restrict__ ray_plane_normals,
 	const float focal_x, const float focal_y,
 	float* __restrict__ final_T,
 	uint32_t* __restrict__ n_contrib,
@@ -355,10 +363,29 @@ renderCUDA(
 			if (power > 0.0f)
 				continue;
 
-			float3 normal = {normals[collected_id[j] * 3], normals[collected_id[j] * 3 + 1], normals[collected_id[j] * 3 + 2]};
+			// `normal_geo` parameterises the ray-plane DEPTH (auxiliary.h::intersect),
+			// `normal_out` is what gets alpha-blended into outmap[NORMAL_OFFSET..].
+			// They differ only when the analytic ray-plane normal is enabled:
+			// the depth stays on the Python-side normals (bitwise unchanged)
+			// unless no normals were supplied at all.
+			const int gid_j = collected_id[j];
+			float3 normal_geo;
+			float3 normal_out;
+			if (ANALYTIC_NORMAL)
+			{
+				normal_out = ray_plane_normals[gid_j];
+				normal_geo = (normals != nullptr)
+					? float3{ normals[gid_j * 3], normals[gid_j * 3 + 1], normals[gid_j * 3 + 2] }
+					: normal_out;
+			}
+			else
+			{
+				normal_geo = { normals[gid_j * 3], normals[gid_j * 3 + 1], normals[gid_j * 3 + 2] };
+				normal_out = normal_geo;
+			}
 			float depth;
 			if (dirs != nullptr) {
-				depth = intersect(xyz, normal, dir_pix);
+				depth = intersect(xyz, normal_geo, dir_pix);
 			}
 			else {
 				depth = depths[collected_id[j]];
@@ -414,7 +441,7 @@ renderCUDA(
 				}
 
 				for (int ch = 0; ch < 3; ch++)
-					N[ch] += index(normal, ch) * w;
+					N[ch] += index(normal_out, ch) * w;
 			}
 
 			if (MEDIAN)
@@ -1039,6 +1066,7 @@ void FORWARD::render(
 	const float* dirs,
 	const float4* conic_opacity,
 	const float4* ray_planes,
+	const float3* ray_plane_normals,
 	const float focal_x, const float focal_y,
 	float* final_T,
 	uint32_t* n_contrib,
@@ -1050,10 +1078,11 @@ void FORWARD::render(
 	float* median_t,
 	float* median_dTdt,
 	const bool* inside,
-	const bool return_median_depth)
+	const bool return_median_depth,
+	const bool use_analytic_normal)
 {
-#define RENDER_CUDA_CALL(MEDIAN_FLAG)                                      \
-	renderCUDA<NUM_CHANNELS, NUM_OBJECTS, MEDIAN_FLAG> << <grid, block >> > ( \
+#define RENDER_CUDA_CALL(MEDIAN_FLAG, ANALYTIC_FLAG)                                     \
+	renderCUDA<NUM_CHANNELS, NUM_OBJECTS, MEDIAN_FLAG, ANALYTIC_FLAG> << <grid, block >> > ( \
 		ranges,                                                            \
 		point_list,                                                        \
 		W, H,                                                              \
@@ -1066,6 +1095,7 @@ void FORWARD::render(
 		dirs,                                                              \
 		conic_opacity,                                                     \
 		ray_planes,                                                        \
+		ray_plane_normals,                                                 \
 		focal_x, focal_y,                                                  \
 		final_T,                                                           \
 		n_contrib,                                                         \
@@ -1079,9 +1109,19 @@ void FORWARD::render(
 		inside)
 
 	if (return_median_depth)
-		RENDER_CUDA_CALL(true);
+	{
+		if (use_analytic_normal)
+			RENDER_CUDA_CALL(true, true);
+		else
+			RENDER_CUDA_CALL(true, false);
+	}
 	else
-		RENDER_CUDA_CALL(false);
+	{
+		if (use_analytic_normal)
+			RENDER_CUDA_CALL(false, true);
+		else
+			RENDER_CUDA_CALL(false, false);
+	}
 
 #undef RENDER_CUDA_CALL
 }
@@ -1193,6 +1233,7 @@ void FORWARD::preprocess(int P, int D, int M,
 	float4* conic_opacity,
 	float* coefs,
 	float4* ray_planes,
+	float3* ray_plane_normals,
 	const dim3 grid,
 	uint32_t* tiles_touched,
 	bool prefiltered)
@@ -1224,6 +1265,7 @@ void FORWARD::preprocess(int P, int D, int M,
 		conic_opacity,
 		coefs,
 		ray_planes,
+		ray_plane_normals,
 		grid,
 		tiles_touched,
 		prefiltered

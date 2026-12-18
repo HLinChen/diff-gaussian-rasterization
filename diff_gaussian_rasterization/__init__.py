@@ -327,6 +327,7 @@ class _RasterizeGaussians(torch.autograd.Function):
                 raster_settings.debug,
                 raster_settings.return_median_depth,
                 raster_settings.kernel_size,
+                raster_settings.use_analytic_normal,
             )
             if raster_settings.debug:
                 cpu_args = cpu_deep_copy_tuple(args) # Copy them before they can be corrupted
@@ -564,7 +565,8 @@ class _RasterizeGaussians(torch.autograd.Function):
                 raster_settings.return_median_depth,
                 raster_settings.median_depth_opacity_grad,
                 raster_settings.median_depth_densify_grad,
-                raster_settings.kernel_size)
+                raster_settings.kernel_size,
+                raster_settings.use_analytic_normal)
 
         # Compute gradients for relevant tensors by invoking backward method
         if raster_settings.debug:
@@ -628,6 +630,22 @@ class GaussianRasterizationSettings(NamedTuple):
     # d(t_peak)/d(d.xy) branch is accumulated into both, including the abs
     # channel, matching GGGS's render_backward.cu.
     median_depth_densify_grad : bool = False
+    # --- GGGS analytic ray-plane normal -----------------------------------
+    # When False (default) the per-Gaussian normal that is alpha-blended into
+    # outmap[4:7] is `normals_precomp` (supplied by Python), and the whole
+    # rasterizer is bitwise identical to the pre-flag behaviour.
+    #
+    # When True that normal is instead derived ANALYTICALLY from the 3D
+    # covariance ray plane (GGGS render_forward.cu:232-240), so outmap[4:7] is
+    # consistent with the ray-plane depth by construction, and its gradient
+    # flows to means3D / scales / rotations (or cov3D_precomp) instead of to
+    # `normals_precomp`.  Frame: CAMERA space, unit length, camera facing -
+    # exactly the frame and sign of outmap[4:7] today (see ray_plane.h).
+    #
+    # `normals_precomp` is still used for the ray-plane DEPTH (outmap[3:4]) and
+    # therefore still receives a gradient; pass it as before.  If it is omitted
+    # entirely, the analytic normal drives the depth too.
+    use_analytic_normal : bool = False
 
 class GaussianRasterizer(nn.Module):
     def __init__(self, raster_settings):

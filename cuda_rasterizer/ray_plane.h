@@ -313,7 +313,20 @@ __forceinline__ __device__ bool rayCovCamInv(
 	return well_conditioned;
 }
 
-// Forward: compute ray_plane = { px, py, tc, rsigma } for one Gaussian.
+// Forward: compute ray_plane = { px, py, tc, rsigma } for one Gaussian, and -
+// when `normal != nullptr` - the GGGS ANALYTIC RAY-PLANE NORMAL derived from
+// the very same ray parameterisation (GGGS render_forward.cu:232-240).
+//
+// FRAME / SIGN CONVENTION of `*normal` (see also forward.cu):
+//   * CAMERA space (the same frame as `points_xyz_view` and `dirs`, i.e. the
+//     frame in which auxiliary.h::intersect() is evaluated and in which
+//     outmap[NORMAL_OFFSET ..] is accumulated).
+//   * unit length.
+//   * CAMERA FACING: for a Gaussian whose ray plane is flat (plane ~ 0) the
+//     result degenerates to -t / ||t||, i.e. it points from the Gaussian back
+//     towards the camera origin (n . view_dir < 0, n.z < 0 in front of the
+//     camera).  This is exactly GGGS' own out_normal convention.
+//
 // Returns `well_conditioned` (false => rsigma == 0 => the Gaussian behaves as a
 // hard step along the ray instead of a smooth "ball").
 __forceinline__ __device__ bool computeRayPlane(
@@ -325,7 +338,8 @@ __forceinline__ __device__ bool computeRayPlane(
 	const glm::vec3* scale,
 	const glm::vec4* rotation,
 	const float mod,
-	float4& ray_plane)
+	float4& ray_plane,
+	float3* normal = nullptr)
 {
 	float3 t = transformPoint4x3(mean, viewmatrix);
 	// NOTE: tc is evaluated on the UNCLAMPED camera position (matches GGGS).
@@ -382,6 +396,39 @@ __forceinline__ __device__ bool computeRayPlane(
 		plane[1] * factor_normal / focal_y,
 		tc,
 		rsigma };
+
+	// --- GGGS analytic ray-plane normal (render_forward.cu:232-240) --------
+	// `nJ` is written exactly as in GGGS.  Note that glm's mat3 constructor is
+	// COLUMN major, so the three rows written below are the COLUMNS of nJ:
+	// nJ == transpose(d(u, v, l) / d(t.x, t.y, t.z)), i.e. the covector
+	// (normal) pull-back from ray space to camera space.
+	if (normal != nullptr)
+	{
+		const glm::vec3 ray_normal_vector = {
+			-plane[0] * factor_normal,
+			-plane[1] * factor_normal,
+			-1.f };
+		const glm::mat3 nJ = glm::mat3(
+			1.f / t.z, 0.0f, -t.x / (t.z * t.z),
+			0.0f, 1.f / t.z, -t.y / (t.z * t.z),
+			t.x / l, t.y / l, t.z / l);
+		const glm::vec3 cam_normal_vector = nJ * ray_normal_vector;
+
+		// glm::normalize would produce NaN for a (numerically) zero vector; the
+		// fallback is the view direction, which is the plane -> 0 limit of the
+		// expression above and keeps the output a unit vector no matter what.
+		// NOTE: the backward (computeRayPlaneBackwardCUDA) uses the very same
+		// test and drops the gradient when it fires.
+		const float rlen = rnorm3df(cam_normal_vector.x, cam_normal_vector.y, cam_normal_vector.z);
+		// NaN fails both comparisons, +inf fails the second one.
+		if (rlen > 0.f && rlen < 3.0e38f)
+			*normal = { cam_normal_vector.x * rlen, cam_normal_vector.y * rlen, cam_normal_vector.z * rlen };
+		else
+		{
+			const float rl = 1.f / fmaxf(l, 1e-12f);
+			*normal = { -t.x * rl, -t.y * rl, -t.z * rl };
+		}
+	}
 
 	return well_conditioned;
 }

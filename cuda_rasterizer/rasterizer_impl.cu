@@ -171,6 +171,7 @@ CudaRasterizer::GeometryState CudaRasterizer::GeometryState::fromChunk(char*& ch
 	// Appended last on purpose: every field above keeps its original offset.
 	obtain(chunk, geom.coefs, P, 128);
 	obtain(chunk, geom.ray_planes, P, 128);
+	obtain(chunk, geom.ray_plane_normals, P, 128);
 	return geom;
 }
 
@@ -267,6 +268,7 @@ int CudaRasterizer::Rasterizer::forward(
 	int* radii,
 	const bool* inside,
 	const bool return_median_depth,
+	const bool use_analytic_normal,
 	bool debug)
 {
 	const float focal_y = height / (2.0f * tan_fovy);
@@ -320,7 +322,10 @@ int CudaRasterizer::Rasterizer::forward(
 		geomState.rgb,
 		geomState.conic_opacity,
 		geomState.coefs,
-		return_median_depth ? geomState.ray_planes : nullptr,
+		// The analytic normal is derived from the very same ray parameterisation,
+		// so it needs ray_planes to be filled in as well.
+		(return_median_depth || use_analytic_normal) ? geomState.ray_planes : nullptr,
+		use_analytic_normal ? geomState.ray_plane_normals : nullptr,
 		tile_grid,
 		geomState.tiles_touched,
 		prefiltered
@@ -389,6 +394,7 @@ int CudaRasterizer::Rasterizer::forward(
 		dirs,
 		geomState.conic_opacity,
 		geomState.ray_planes,
+		use_analytic_normal ? geomState.ray_plane_normals : nullptr,
 		focal_x, focal_y,
 		imgState.accum_alpha,
 		imgState.n_contrib,
@@ -400,7 +406,8 @@ int CudaRasterizer::Rasterizer::forward(
 		imgState.median_t,
 		imgState.median_dTdt,
 		inside,
-		return_median_depth), debug);
+		return_median_depth,
+		use_analytic_normal), debug);
 
 	return num_rendered;
 }
@@ -656,10 +663,12 @@ void CudaRasterizer::Rasterizer::backward(
 	float* dL_dscale,
 	float* dL_drot,
 	float* dL_dray_planes,
+	float* dL_dray_plane_normals,
 	const bool* inside,
 	const bool return_median_depth,
 	const bool median_depth_opacity_grad,
 	const bool median_depth_densify_grad,
+	const bool use_analytic_normal,
 	bool debug)
 {
 	GeometryState geomState = GeometryState::fromChunk(geom_buffer, P);
@@ -726,7 +735,10 @@ void CudaRasterizer::Rasterizer::backward(
 		kernel_size,
 		return_median_depth,
 		median_depth_opacity_grad,
-		median_depth_densify_grad), debug)
+		median_depth_densify_grad,
+		use_analytic_normal ? geomState.ray_plane_normals : nullptr,
+		(float3*)dL_dray_plane_normals,
+		use_analytic_normal), debug)
 
 	// Take care of the rest of preprocessing. Was the precomputed covariance
 	// given to us or a scales/rot pair? If precomputed, pass that. If not,
@@ -761,7 +773,9 @@ void CudaRasterizer::Rasterizer::backward(
 		geomState.coefs,
 		kernel_size,
 		(const float4*)dL_dray_planes,
-		return_median_depth), debug)
+		return_median_depth,
+		(const float3*)dL_dray_plane_normals,
+		use_analytic_normal), debug)
 }
 
 
@@ -847,6 +861,7 @@ int CudaRasterizer::Rasterizer::forwardCount(
 		geomState.conic_opacity,
 		geomState.coefs,
 		nullptr,				// ray_planes: median depth not used here
+		nullptr,				// ray_plane_normals: analytic normal not used here
 		tile_grid,
 		geomState.tiles_touched,
 		prefiltered
@@ -1000,6 +1015,7 @@ int CudaRasterizer::Rasterizer::forwardVisi(
 		geomState.conic_opacity,
 		geomState.coefs,
 		nullptr,				// ray_planes: median depth not used here
+		nullptr,				// ray_plane_normals: analytic normal not used here
 		tile_grid,
 		geomState.tiles_touched,
 		prefiltered
@@ -1150,6 +1166,7 @@ int CudaRasterizer::Rasterizer::forwardVisiAcc(
 		geomState.conic_opacity,
 		geomState.coefs,
 		nullptr,				// ray_planes: median depth not used here
+		nullptr,				// ray_plane_normals: analytic normal not used here
 		tile_grid,
 		geomState.tiles_touched,
 		prefiltered

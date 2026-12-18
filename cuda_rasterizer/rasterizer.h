@@ -58,6 +58,10 @@ namespace CudaRasterizer
 			int* radii = nullptr,
 			const bool* inside = nullptr,
 			const bool return_median_depth = false,
+			// GGGS analytic ray-plane normal: when true the per-Gaussian normal
+			// blended into out_color[NORMAL_OFFSET..] is derived from the ray
+			// plane instead of being taken from `normals_precomp`.
+			const bool use_analytic_normal = false,
 			bool debug = false);
 
 		// overload forward 
@@ -209,10 +213,14 @@ namespace CudaRasterizer
 			float* dL_dscale,
 			float* dL_drot,
 			float* dL_dray_planes,
+			// dL/d(analytic ray-plane normal), [P, 3]; nullptr when the
+			// analytic normal is disabled.
+			float* dL_dray_plane_normals,
 			const bool* inside,
 			const bool return_median_depth,
 			const bool median_depth_opacity_grad,
 			const bool median_depth_densify_grad,
+			const bool use_analytic_normal,
 			bool debug);
 	};
 };

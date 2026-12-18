@@ -45,7 +45,8 @@ RasterizeGaussiansCUDA(
 	const torch::Tensor& inside,
 	const bool debug,
 	const bool return_median_depth,
-	const float kernel_size);
+	const float kernel_size,
+	const bool use_analytic_normal);
 
 std::tuple<torch::Tensor, torch::Tensor, int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 CountGaussiansCUDA(
@@ -154,7 +155,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 	const bool return_median_depth,
 	const bool median_depth_opacity_grad,
 	const bool median_depth_densify_grad,
-	const float kernel_size);
+	const float kernel_size,
+	const bool use_analytic_normal);
 
 // Forward-only GGGS transmittance point query for Marching Tetrahedra.
 // Returns (num_rendered, transmittance [PN] float32, inside [PN] bool).

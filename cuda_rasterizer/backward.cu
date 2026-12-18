@@ -311,10 +311,14 @@ __global__ void computeCov2DCUDA(int P,
 // Backward of the GGGS ray parameterisation  ray_plane = { px, py, tc, rsigma }
 //
 // Ported from GGGS' render_backward.cu::computeCov2DCUDA, restricted to the
-// ray-plane terms only (this repository keeps its own, untouched,
-// computeCov2DCUDA for the conic path and takes per-Gaussian normals from
-// Python, so GGGS' normal terms are dropped => dL_dnormal == 0 and therefore
-// dL_dnJ == 0, dL_du_nJ == dL_dv_nJ == dL_dz_nJ == 0).
+// ray-plane terms (this repository keeps its own, untouched, computeCov2DCUDA
+// for the conic path).
+//
+// The analytic ray-plane normal (`dL_dray_plane_normals != nullptr`) adds back
+// GGGS' dL_dnJ chain (render_backward.cu:438-516); when it is nullptr the
+// per-Gaussian normals come from Python and dL_dnormal == 0, hence dL_dnJ == 0
+// and dL_du_nJ == dL_dv_nJ == dL_dz_nJ == 0 -- i.e. the legacy behaviour is
+// recovered bit for bit.
 //
 // Ordering contract:
 //   computeCov2DCUDA               (ASSIGNS dL_dmeans, dL_dcov)
@@ -335,6 +339,7 @@ __global__ void computeRayPlaneBackwardCUDA(int P,
 	const float tan_fovx, const float tan_fovy,
 	const float* view_matrix,
 	const float4* dL_dray_planes,
+	const float3* dL_dray_plane_normals,
 	glm::vec3* dL_dmeans,
 	float* dL_dcov)
 {
@@ -342,8 +347,16 @@ __global__ void computeRayPlaneBackwardCUDA(int P,
 	if (idx >= P || !(radii[idx] > 0))
 		return;
 
-	const float4 dL_drp_raw = dL_dray_planes[idx];
-	if (dL_drp_raw.x == 0.0f && dL_drp_raw.y == 0.0f && dL_drp_raw.z == 0.0f && dL_drp_raw.w == 0.0f)
+	// Either source of gradient may be absent (median depth off / analytic
+	// normal off); a null buffer reads as an exact zero gradient.
+	const float4 dL_drp_raw = (dL_dray_planes != nullptr)
+		? dL_dray_planes[idx] : float4{ 0.0f, 0.0f, 0.0f, 0.0f };
+	const glm::vec3 dL_dnormal = (dL_dray_plane_normals != nullptr)
+		? glm::vec3(dL_dray_plane_normals[idx].x, dL_dray_plane_normals[idx].y, dL_dray_plane_normals[idx].z)
+		: glm::vec3(0.0f);
+	const bool has_normal_grad = (dL_dnormal.x != 0.0f) || (dL_dnormal.y != 0.0f) || (dL_dnormal.z != 0.0f);
+	if (!has_normal_grad
+		&& dL_drp_raw.x == 0.0f && dL_drp_raw.y == 0.0f && dL_drp_raw.z == 0.0f && dL_drp_raw.w == 0.0f)
 		return;
 
 	// Forward divided plane.x / plane.y by the focal lengths.
@@ -453,9 +466,68 @@ __global__ void computeRayPlaneBackwardCUDA(int P,
 	const bool rsigma_clamped = !well_conditioned || !(rsigmat >= 0.0f) || !(rsigmat <= (float)MEDIAN_MAX_RSIGMA);
 	const float dL_drsigma = rsigma_clamped ? 0.0f : dL_drsigma_in;
 
+	// --- analytic ray-plane normal (GGGS render_backward.cu:438-516) ------
+	//
+	//   ray_normal_vector = { -plane.x * factor_normal, -plane.y * factor_normal, -1 }
+	//   normal            = normalize(nJ * ray_normal_vector)
+	//
+	// so the normal gradient enters through (a) `plane` / `factor_normal`,
+	// exactly like ray_plane.xy but with a MINUS sign, and (b) `nJ`, which is a
+	// function of (u, v, t.z) only.
+	glm::vec3 dL_dray_normal_vector = glm::vec3(0.0f);
+	float dL_du_nJ = 0.0f;
+	float dL_dv_nJ = 0.0f;
+	float dL_dz_nJ = 0.0f;
+	if (has_normal_grad)
+	{
+		const glm::mat3 nJ = glm::mat3(
+			1.f / t.z, 0.0f, -t.x / (t.z * t.z),
+			0.0f, 1.f / t.z, -t.y / (t.z * t.z),
+			t.x / l, t.y / l, t.z / l);
+		const glm::vec3 ray_normal_vector = { -plane.x * factor_normal, -plane.y * factor_normal, -1.0f };
+		const glm::vec3 cam_normal_vector = nJ * ray_normal_vector;
+		const float rlen = rnorm3df(cam_normal_vector.x, cam_normal_vector.y, cam_normal_vector.z);
+
+		// Mirrors the forward's degenerate test: there the output falls back to
+		// the (plane independent) view direction, so the gradient is zero.
+		if (rlen > 0.0f && rlen < 3.0e38f)
+		{
+			const glm::vec3 normal_vector = cam_normal_vector * rlen;
+
+			// d(normalize(x))^T * g = (g - n * <n, g>) / ||x||.
+			//
+			// REFERENCE PARITY NOTE: GGGS (render_backward.cu:469) evaluates
+			// `rlv = rnorm3df(normal_vector...)` on the ALREADY NORMALISED
+			// vector, i.e. rlv == 1, which drops the 1 / ||cam_normal_vector||
+			// factor.  That leaves the gradient DIRECTION right but its
+			// MAGNITUDE scaled by ||cam_normal_vector||, and it fails a
+			// finite-difference gradcheck.  We use the mathematically correct
+			// `rlen` here; to reproduce the reference bit for bit, replace
+			// `rlen` with 1.0f on the next line only.
+			const glm::vec3 dL_dcam_normal_vector =
+				(dL_dnormal - normal_vector * glm::dot(normal_vector, dL_dnormal)) * rlen;
+
+			dL_dray_normal_vector = glm::transpose(nJ) * dL_dcam_normal_vector;
+
+			// dL_dnJ[col][row] == dL_dcam_normal_vector[row] * ray_normal_vector[col]
+			const glm::mat3 dL_dnJ = glm::outerProduct(dL_dcam_normal_vector, ray_normal_vector);
+
+			// nJ column 2 == (u, v, 1) / sqrt(ray_len2); columns 0/1 carry the
+			// 1/t.z and -u/t.z, -v/t.z entries.
+			const float aux_nJ = (-dL_dnJ[2][0] * u - dL_dnJ[2][1] * v - dL_dnJ[2][2]) / ray_len2 * ray_len_inv;
+			dL_du_nJ = -dL_dnJ[0][2] / t.z + dL_dnJ[2][0] * ray_len_inv + aux_nJ * u;
+			dL_dv_nJ = -dL_dnJ[1][2] / t.z + dL_dnJ[2][1] * ray_len_inv + aux_nJ * v;
+			dL_dz_nJ = (dL_dnJ[0][0] + dL_dnJ[1][1] - dL_dnJ[0][2] * u - dL_dnJ[1][2] * v) / (-t.z * t.z);
+		}
+	}
+
 	// --- plane / factor_normal ------------------------------------------
-	const float dL_dfactor_normal = plane.x * dL_dray_plane_x + plane.y * dL_dray_plane_y;
-	const glm::vec2 dL_dplane = glm::vec2(dL_dray_plane_x * factor_normal, dL_dray_plane_y * factor_normal);
+	// ray_plane.xy and ray_normal_vector.xy share the (plane * factor_normal)
+	// sub-expression; the normal uses it with a minus sign (GGGS:473-477).
+	const float dL_drp_eff_x = dL_dray_plane_x - dL_dray_normal_vector.x;
+	const float dL_drp_eff_y = dL_dray_plane_y - dL_dray_normal_vector.y;
+	const float dL_dfactor_normal = plane.x * dL_drp_eff_x + plane.y * dL_drp_eff_y;
+	const glm::vec2 dL_dplane = glm::vec2(dL_drp_eff_x * factor_normal, dL_drp_eff_y * factor_normal);
 	const glm::vec3 dL_dplane_append = glm::vec3(dL_dplane.x, dL_dplane.y, 0.0f);
 	const float aux = dL_dplane.x * plane.x + dL_dplane.y * plane.y;
 
@@ -495,9 +567,9 @@ __global__ void computeRayPlaneBackwardCUDA(int P,
 	const float dL_dv_factor = aux_factor * v;
 	const float dL_dz_factor = dL_dfactor_normal * ray_len_inv;
 
-	const float dL_du = dL_du_plane + dL_du_factor + dL_du_sigma;
-	const float dL_dv = dL_dv_plane + dL_dv_factor + dL_dv_sigma;
-	const float dL_dz = dL_dz_factor;
+	const float dL_du = dL_du_nJ + dL_du_plane + dL_du_factor + dL_du_sigma;
+	const float dL_dv = dL_dv_nJ + dL_dv_plane + dL_dv_factor + dL_dv_sigma;
+	const float dL_dz = dL_dz_nJ + dL_dz_factor;
 
 	// --- gradient w.r.t. the 3D covariance -------------------------------
 	glm::mat3 dL_dVrk;
@@ -693,8 +765,14 @@ __global__ void preprocessCUDA(
 		computeCov3D(idx, scales[idx], scale_modifier, rotations[idx], dL_dcov3D, dL_dscale, dL_drot);
 }
 
+// float3 is three CONTIGUOUS floats, so &v.x + ch addresses channel `ch`.
+__device__ __forceinline__ void atomicAddFloat3Channel(float3* base, int idx, int ch, float v)
+{
+	atomicAdd(&(base[idx].x) + ch, v);
+}
+
 // Backward version of the rendering procedure.
-template <uint32_t C, uint32_t O, bool MEDIAN>
+template <uint32_t C, uint32_t O, bool MEDIAN, bool ANALYTIC_NORMAL>
 __global__ void __launch_bounds__(BLOCK_X * BLOCK_Y)
 renderCUDA(
 	const uint2* __restrict__ ranges,
@@ -736,7 +814,10 @@ renderCUDA(
 	float4* __restrict__ dL_dray_planes,
 	const float kernel_size,
 	const bool median_depth_opacity_grad,
-	const bool median_depth_densify_grad
+	const bool median_depth_densify_grad,
+	// --- GGGS analytic ray-plane normal -----------------------------------
+	const float3* __restrict__ ray_plane_normals,
+	float3* __restrict__ dL_dray_plane_normals
 )
 {
 	// We rasterize again. Compute necessary block info.
@@ -768,6 +849,7 @@ renderCUDA(
 	__shared__ bool collected_inside[BLOCK_SIZE];
 	__shared__ float collected_coefs[BLOCK_SIZE];
 	__shared__ float4 collected_ray_planes[MEDIAN ? BLOCK_SIZE : 1];
+	__shared__ float3 collected_anormals[ANALYTIC_NORMAL ? BLOCK_SIZE : 1];
 
 	// In the forward, we stored the final value for T, the
 	// product of all (1 - alpha) factors. 
@@ -1023,14 +1105,19 @@ renderCUDA(
 			for (int i = 0; i < C; i++)
 				collected_colors[i * BLOCK_SIZE + block.thread_rank()] = colors[coll_id * C + i];
 			collected_depths[block.thread_rank()] = depths[coll_id];
-			for (int i = 0; i < 3; i++)
-				collected_normals[i * BLOCK_SIZE + block.thread_rank()] = normals[coll_id * 3 + i];
+			// `normals` may legitimately be null when the analytic normal is on
+			// and no `normals_precomp` was supplied (see the forward).
+			if (!ANALYTIC_NORMAL || normals != nullptr)
+				for (int i = 0; i < 3; i++)
+					collected_normals[i * BLOCK_SIZE + block.thread_rank()] = normals[coll_id * 3 + i];
 			if (objects != nullptr) {
 				for (int i = 0; i < O; i++)
 					collected_objects[i * BLOCK_SIZE + block.thread_rank()] = objects[coll_id * O + i];
 			}
 			collected_inside[block.thread_rank()] = inside_gs[coll_id];
 			collected_coefs[block.thread_rank()] = coefs[coll_id];
+			if (ANALYTIC_NORMAL)
+				collected_anormals[block.thread_rank()] = ray_plane_normals[coll_id];
 		}
 		block.sync();
 
@@ -1058,7 +1145,25 @@ renderCUDA(
 			if (alpha < 1.0f / 255.0f)
 				continue;
 
-			const float3 normal = {collected_normals[j], collected_normals[BLOCK_SIZE + j], collected_normals[2 * BLOCK_SIZE + j]};
+			// Mirrors the forward exactly: `normal_geo` drives the ray-plane
+			// depth, `normal_out` is the quantity that was alpha-blended into
+			// outmap[NORMAL_OFFSET..].
+			const bool py_normals = (!ANALYTIC_NORMAL) || (normals != nullptr);
+			float3 normal_geo;
+			float3 normal_out;
+			if (ANALYTIC_NORMAL)
+			{
+				normal_out = collected_anormals[j];
+				normal_geo = py_normals
+					? float3{ collected_normals[j], collected_normals[BLOCK_SIZE + j], collected_normals[2 * BLOCK_SIZE + j] }
+					: normal_out;
+			}
+			else
+			{
+				normal_geo = { collected_normals[j], collected_normals[BLOCK_SIZE + j], collected_normals[2 * BLOCK_SIZE + j] };
+				normal_out = normal_geo;
+			}
+			const float3 normal = normal_geo;
 			float c_d;
 			if (dirs != nullptr) {
 				c_d = intersect(xyz, normal, dir_pix);
@@ -1186,8 +1291,9 @@ renderCUDA(
 				// Propagate gradients from pixel normal to opacity
 				for (int ch = 0; ch < 3; ch++)
 				{
-					const float n = collected_normals[ch * BLOCK_SIZE + j];
-					// const float n = index(normal, ch);
+					// The BLENDED normal (== the Python one unless the analytic
+					// ray-plane normal is enabled).
+					const float n = index(normal_out, ch);
 					// Update last normal (to be used in the next iteration)
 					accum_normal_rec[ch] = last_alpha * last_normal[ch] + (1.f - last_alpha) * accum_normal_rec[ch];
 					accum_normal_rec2[ch] = last_alpha + (1.f - last_alpha) * accum_normal_rec2[ch];
@@ -1196,14 +1302,24 @@ renderCUDA(
 					const float dL_dchannel = dL_dpixel_normal[ch];
 					// dL_dopa += (n - accum_normal_rec[ch]) * dL_dchannel;
 					dL_dopa += (((n - accum_normal_rec[ch]) - last_normal[ch] * (1 - accum_normal_rec2[ch])) / weight_final) * dL_dchannel;
-					// Update the gradients w.r.t. normal of the Gaussian. 
+					// Update the gradients w.r.t. normal of the Gaussian.
 					// Atomic, since this pixel is just one of potentially
 					// many that were affected by this Gaussian.
 					// atomicAdd(&(dL_dnormals[global_id * 3 + ch]), dchannel_dnormal * dL_dchannel);
-					atomicAdd(&(dL_dnormals[global_id * 3 + ch]), (dchannel_dnormal / weight_final) * dL_dchannel);
+					const float dL_dn_blend = (dchannel_dnormal / weight_final) * dL_dchannel;
+					if (ANALYTIC_NORMAL)
+						// -> computeRayPlaneBackwardCUDA -> means3D / scales / rotations.
+						atomicAddFloat3Channel(dL_dray_plane_normals, global_id, ch, dL_dn_blend);
+					else
+						atomicAdd(&(dL_dnormals[global_id * 3 + ch]), dL_dn_blend);
 					if (dirs != nullptr)
 					{
-						atomicAdd(&(dL_dnormals[global_id * 3 + ch]), index(dL_dnormal_depth, ch));
+						// The ray-plane DEPTH gradient always follows whichever
+						// normal the forward's intersect() actually used.
+						if (py_normals)
+							atomicAdd(&(dL_dnormals[global_id * 3 + ch]), index(dL_dnormal_depth, ch));
+						else
+							atomicAddFloat3Channel(dL_dray_plane_normals, global_id, ch, index(dL_dnormal_depth, ch));
 					}
 				}
 			}
@@ -1302,7 +1418,9 @@ void BACKWARD::preprocess(
 	const float* coefs,
 	const float kernel_size,
 	const float4* dL_dray_planes,
-	const bool return_median_depth)
+	const bool return_median_depth,
+	const float3* dL_dray_plane_normals,
+	const bool use_analytic_normal)
 {
 	// Propagate gradients for the path of 2D conic matrix computation.
 	// Somewhat long, thus it is its own kernel rather than being part of
@@ -1325,10 +1443,11 @@ void BACKWARD::preprocess(
 		(float3*)dL_dmean3D,
 		dL_dcov3D);
 
-	// GGGS continuous median depth: fold dL/d(ray_plane) into dL/d(mean3D) and
+	// GGGS continuous median depth / analytic ray-plane normal: fold
+	// dL/d(ray_plane) and dL/d(ray-plane normal) into dL/d(mean3D) and
 	// dL/d(cov3D).  MUST sit between computeCov2DCUDA (which *assigns*) and
 	// preprocessCUDA (whose computeCov3D consumes dL_dcov3D).
-	if (return_median_depth)
+	if (return_median_depth || use_analytic_normal)
 		computeRayPlaneBackwardCUDA << <(P + 255) / 256, 256 >> > (
 			P,
 			means3D,
@@ -1342,7 +1461,8 @@ void BACKWARD::preprocess(
 			tan_fovx,
 			tan_fovy,
 			viewmatrix,
-			dL_dray_planes,
+			return_median_depth ? dL_dray_planes : nullptr,
+			use_analytic_normal ? dL_dray_plane_normals : nullptr,
 			dL_dmean3D,
 			dL_dcov3D);
 
@@ -1414,10 +1534,13 @@ void BACKWARD::render(
 	const float kernel_size,
 	const bool return_median_depth,
 	const bool median_depth_opacity_grad,
-	const bool median_depth_densify_grad)
+	const bool median_depth_densify_grad,
+	const float3* ray_plane_normals,
+	float3* dL_dray_plane_normals,
+	const bool use_analytic_normal)
 {
-#define RENDER_BACKWARD_CUDA_CALL(MEDIAN_FLAG)                                      \
-	renderCUDA<NUM_CHANNELS, NUM_OBJECTS, MEDIAN_FLAG> << <grid, block >> >(        \
+#define RENDER_BACKWARD_CUDA_CALL(MEDIAN_FLAG, ANALYTIC_FLAG)                               \
+	renderCUDA<NUM_CHANNELS, NUM_OBJECTS, MEDIAN_FLAG, ANALYTIC_FLAG> << <grid, block >> >( \
 		ranges,                                                                     \
 		point_list,                                                                 \
 		W, H,                                                                       \
@@ -1456,12 +1579,24 @@ void BACKWARD::render(
 		dL_dray_planes,                                                             \
 		kernel_size,                                                                \
 		median_depth_opacity_grad,                                                  \
-		median_depth_densify_grad)
+		median_depth_densify_grad,                                                  \
+		ray_plane_normals,                                                          \
+		dL_dray_plane_normals)
 
 	if (return_median_depth)
-		RENDER_BACKWARD_CUDA_CALL(true);
+	{
+		if (use_analytic_normal)
+			RENDER_BACKWARD_CUDA_CALL(true, true);
+		else
+			RENDER_BACKWARD_CUDA_CALL(true, false);
+	}
 	else
-		RENDER_BACKWARD_CUDA_CALL(false);
+	{
+		if (use_analytic_normal)
+			RENDER_BACKWARD_CUDA_CALL(false, true);
+		else
+			RENDER_BACKWARD_CUDA_CALL(false, false);
+	}
 
 #undef RENDER_BACKWARD_CUDA_CALL
 }

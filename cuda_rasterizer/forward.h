@@ -48,6 +48,8 @@ namespace FORWARD
 		float4* conic_opacity,
 		float* coefs,
 		float4* ray_planes,
+		// GGGS analytic ray-plane normal, nullptr == not requested.
+		float3* ray_plane_normals,
 		const dim3 grid,
 		uint32_t* tiles_touched,
 		bool prefiltered);
@@ -67,6 +69,8 @@ namespace FORWARD
 		const float* dirs,
 		const float4* conic_opacity,
 		const float4* ray_planes,
+		// GGGS analytic ray-plane normals; non-null <=> use_analytic_normal.
+		const float3* ray_plane_normals,
 		const float focal_x, const float focal_y,
 		float* final_T,
 		uint32_t* n_contrib,
@@ -78,7 +82,8 @@ namespace FORWARD
 		float* median_t,
 		float* median_dTdt,
 		const bool* inside,
-		const bool return_median_depth);
+		const bool return_median_depth,
+		const bool use_analytic_normal);
 
 	// 
 
