@@ -71,7 +71,10 @@ RasterizeGaussiansCUDA(
 	const bool debug,
 	const bool return_median_depth,
 	const float kernel_size,
-	const bool use_analytic_normal)
+	const bool use_analytic_normal,
+	const torch::Tensor& sh_dc,
+	const torch::Tensor& sh_rest,
+	const bool geo_only)
 {
   if (means3D.ndimension() != 2 || means3D.size(1) != 3) {
     AT_ERROR("means3D must have dimensions (num_points, 3)");
@@ -118,6 +121,16 @@ RasterizeGaussiansCUDA(
 	  {
 		M = sh.size(1);
       }
+	  const bool use_split_sh = (sh_dc.numel() > 0);
+	  const int M_rest = (use_split_sh && sh_rest.numel() > 0) ? sh_rest.size(1) : 0;
+	  if (use_split_sh) {
+		TORCH_CHECK(sh_dc.size(0) == P && sh_dc.numel() == P * 3, "sh_dc must have shape [P, 1, 3]");
+		if (degree > 0) {
+			const int req_rest = (degree + 1) * (degree + 1) - 1;
+			TORCH_CHECK(sh_rest.numel() > 0 && sh_rest.size(0) == P && M_rest >= req_rest,
+						"sh_rest must have shape [P, >= (deg+1)^2-1, 3] when degree > 0");
+		}
+	  }
 
 	  rendered = CudaRasterizer::Rasterizer::forward(
 	    geomFunc,
@@ -127,18 +140,18 @@ RasterizeGaussiansCUDA(
 		background.contiguous().data<float>(),
 		W, H,
 		means3D.contiguous().data<float>(),
-		sh.contiguous().data_ptr<float>(),
-		colors.contiguous().data<float>(),
-		normals.contiguous().data<float>(),
-		sh_objs.contiguous().data_ptr<float>(),
+		sh.numel() > 0 ? sh.contiguous().data_ptr<float>() : nullptr,
+		colors.numel() > 0 ? colors.contiguous().data<float>() : nullptr,
+		normals.numel() > 0 ? normals.contiguous().data<float>() : nullptr,
+		sh_objs.numel() > 0 ? sh_objs.contiguous().data_ptr<float>() : nullptr,
 		opacity.contiguous().data<float>(), 
-		scales.contiguous().data_ptr<float>(),
+		scales.numel() > 0 ? scales.contiguous().data_ptr<float>() : nullptr,
 		scale_modifier,
-		rotations.contiguous().data_ptr<float>(),
-		cov3D_precomp.contiguous().data<float>(), 
+		rotations.numel() > 0 ? rotations.contiguous().data_ptr<float>() : nullptr,
+		cov3D_precomp.numel() > 0 ? cov3D_precomp.contiguous().data<float>() : nullptr, 
 		viewmatrix.contiguous().data<float>(), 
 		projmatrix.contiguous().data<float>(),
-		dirs.contiguous().data<float>(),
+		dirs.numel() > 0 ? dirs.contiguous().data<float>() : nullptr,
 		campos.contiguous().data<float>(),
 		tan_fovx,
 		tan_fovy,
@@ -151,7 +164,11 @@ RasterizeGaussiansCUDA(
 		inside.contiguous().data<bool>(),
 		return_median_depth,
 		use_analytic_normal,
-		debug);
+		debug,
+		use_split_sh ? sh_dc.contiguous().data_ptr<float>() : nullptr,
+		(use_split_sh && sh_rest.numel() > 0) ? sh_rest.contiguous().data_ptr<float>() : nullptr,
+		M_rest,
+		geo_only);
   }
   return std::make_tuple(rendered, out_color, radii, geomBuffer, binningBuffer, imgBuffer, out_median_depth, out_median_valid);
 }
@@ -420,7 +437,7 @@ VisiGaussiansAccCUDA(
 }
 
 
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
  RasterizeGaussiansBackwardCUDA(
  	const torch::Tensor& background,
 	const torch::Tensor& means3D,
@@ -460,7 +477,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 	const bool median_depth_opacity_grad,
 	const bool median_depth_densify_grad,
 	const float kernel_size,
-	const bool use_analytic_normal)
+	const bool use_analytic_normal,
+	const torch::Tensor& sh_dc,
+	const torch::Tensor& sh_rest)
 {
   const int P = means3D.size(0);
   const int H = dL_dout_color.size(1);
@@ -477,6 +496,16 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
   {	
 	M = sh.size(1);
   }
+  const bool use_split_sh = (sh_dc.numel() > 0);
+  const int M_rest = (use_split_sh && sh_rest.numel() > 0) ? sh_rest.size(1) : 0;
+  if (use_split_sh) {
+	TORCH_CHECK(sh_dc.size(0) == P && sh_dc.numel() == P * 3, "sh_dc must have shape [P, 1, 3]");
+	if (degree > 0) {
+		const int req_rest = (degree + 1) * (degree + 1) - 1;
+		TORCH_CHECK(sh_rest.numel() > 0 && sh_rest.size(0) == P && M_rest >= req_rest,
+					"sh_rest must have shape [P, >= (deg+1)^2-1, 3] when degree > 0");
+	}
+  }
 
   torch::Tensor dL_dmeans3D = torch::zeros({P, 3}, means3D.options());
   torch::Tensor dL_dxyz_view = torch::zeros({P, 3}, means3D.options());
@@ -489,7 +518,9 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
   torch::Tensor dL_dconic = torch::zeros({P, 2, 2}, means3D.options());
   torch::Tensor dL_dopacity = torch::zeros({P, 1}, means3D.options());
   torch::Tensor dL_dcov3D = torch::zeros({P, 6}, means3D.options());
-  torch::Tensor dL_dsh = torch::zeros({P, M, 3}, means3D.options());
+  torch::Tensor dL_dsh = use_split_sh ? torch::empty({0}, means3D.options()) : torch::zeros({P, M, 3}, means3D.options());
+  torch::Tensor dL_dsh_dc = use_split_sh ? torch::zeros({P, 1, 3}, means3D.options()) : torch::empty({0}, means3D.options());
+  torch::Tensor dL_dsh_rest = (use_split_sh && M_rest > 0) ? torch::zeros({P, M_rest, 3}, means3D.options()) : torch::empty({0}, means3D.options());
   torch::Tensor dL_dscales = torch::zeros({P, 3}, means3D.options());
   torch::Tensor dL_drotations = torch::zeros({P, 4}, means3D.options());
   // Internal scratch: dL/d(ray_plane) = dL/d{px, py, tc, rsigma}.  Folded into
@@ -509,19 +540,19 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 	  background.contiguous().data<float>(),
 	  W, H, 
 	  means3D.contiguous().data<float>(),
-	  sh.contiguous().data<float>(),
-	  colors.contiguous().data<float>(),
-	  normals.contiguous().data<float>(),
-	  sh_objs.contiguous().data<float>(),
+	  sh.numel() > 0 ? sh.contiguous().data<float>() : nullptr,
+	  colors.numel() > 0 ? colors.contiguous().data<float>() : nullptr,
+	  normals.numel() > 0 ? normals.contiguous().data<float>() : nullptr,
+	  sh_objs.numel() > 0 ? sh_objs.contiguous().data<float>() : nullptr,
 	  alpha.contiguous().data<float>(),
 	  depth.contiguous().data<float>(),
-	  scales.data_ptr<float>(),
+	  scales.numel() > 0 ? scales.data_ptr<float>() : nullptr,
 	  scale_modifier,
-	  rotations.data_ptr<float>(),
-	  cov3D_precomp.contiguous().data<float>(),
+	  rotations.numel() > 0 ? rotations.data_ptr<float>() : nullptr,
+	  cov3D_precomp.numel() > 0 ? cov3D_precomp.contiguous().data<float>() : nullptr,
 	  viewmatrix.contiguous().data<float>(),
 	  projmatrix.contiguous().data<float>(),
-	  dirs.contiguous().data<float>(),
+	  dirs.numel() > 0 ? dirs.contiguous().data<float>() : nullptr,
 	  campos.contiguous().data<float>(),
 	  tan_fovx,
 	  tan_fovy,
@@ -544,7 +575,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 	  dL_dmeans3D.contiguous().data<float>(),
 	  dL_dxyz_view.contiguous().data<float>(),
 	  dL_dcov3D.contiguous().data<float>(),
-	  dL_dsh.contiguous().data<float>(),
+	  dL_dsh.numel() > 0 ? dL_dsh.contiguous().data<float>() : nullptr,
 	  dL_dscales.contiguous().data<float>(),
 	  dL_drotations.contiguous().data<float>(),
 	  do_median ? dL_dray_planes.contiguous().data<float>() : nullptr,
@@ -554,10 +585,15 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 	  median_depth_opacity_grad,
 	  do_median && median_depth_densify_grad,
 	  use_analytic_normal,
-	  debug);
+	  debug,
+	  use_split_sh ? sh_dc.contiguous().data_ptr<float>() : nullptr,
+	  (use_split_sh && sh_rest.numel() > 0) ? sh_rest.contiguous().data_ptr<float>() : nullptr,
+	  M_rest,
+	  dL_dsh_dc.numel() > 0 ? dL_dsh_dc.contiguous().data_ptr<float>() : nullptr,
+	  dL_dsh_rest.numel() > 0 ? dL_dsh_rest.contiguous().data_ptr<float>() : nullptr);
   }
 
-  return std::make_tuple(dL_dmeans2D, dL_dmeans2D_densify, dL_dcolors, dL_dnormals, dL_dobjects, dL_dopacity, dL_dmeans3D, dL_dcov3D, dL_dsh, dL_dscales, dL_drotations);
+  return std::make_tuple(dL_dmeans2D, dL_dmeans2D_densify, dL_dcolors, dL_dnormals, dL_dobjects, dL_dopacity, dL_dmeans3D, dL_dcov3D, dL_dsh, dL_dscales, dL_drotations, dL_dsh_dc, dL_dsh_rest);
 }
 
 // Forward-only GGGS transmittance query (Marching Tetrahedra extraction).

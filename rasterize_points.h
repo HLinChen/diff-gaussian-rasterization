@@ -46,7 +46,10 @@ RasterizeGaussiansCUDA(
 	const bool debug,
 	const bool return_median_depth,
 	const float kernel_size,
-	const bool use_analytic_normal);
+	const bool use_analytic_normal,
+	const torch::Tensor& sh_dc,
+	const torch::Tensor& sh_rest,
+	const bool geo_only);
 
 std::tuple<torch::Tensor, torch::Tensor, int, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
 CountGaussiansCUDA(
@@ -116,7 +119,7 @@ VisiGaussiansAccCUDA(
 	const bool debug,
 	const bool f_count);
 
-std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
  RasterizeGaussiansBackwardCUDA(
  	const torch::Tensor& background,
 	const torch::Tensor& means3D,
@@ -156,7 +159,69 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 	const bool median_depth_opacity_grad,
 	const bool median_depth_densify_grad,
 	const float kernel_size,
-	const bool use_analytic_normal);
+	const bool use_analytic_normal,
+	const torch::Tensor& sh_dc,
+	const torch::Tensor& sh_rest);
+
+std::tuple<torch::Tensor, torch::Tensor> Compute3DFilterCUDA(
+	const torch::Tensor& xyz,
+	const torch::Tensor& cam_R,
+	const torch::Tensor& cam_t,
+	const torch::Tensor& cam_bx,
+	const torch::Tensor& cam_by);
+
+std::tuple<torch::Tensor, torch::Tensor> FusedBilateralNCCForwardCUDA(
+	const torch::Tensor& gray_ref,
+	const torch::Tensor& gray_nei,
+	const torch::Tensor& uv_ref,
+	const torch::Tensor& offsets,
+	const torch::Tensor& K_ref_inv,
+	const torch::Tensor& K_nei,
+	const torch::Tensor& R_rel,
+	const torch::Tensor& t_rel,
+	const torch::Tensor& n_cam_ref,
+	const torch::Tensor& d_plane,
+	const torch::Tensor& w_geo,
+	const torch::Tensor& geo_ok,
+	const int center_idx,
+	const bool bilateral,
+	const float sigma_color,
+	const float ncc_min_corr,
+	const float ncc_min_var,
+	const bool ncc_square,
+	const float eps);
+
+std::tuple<torch::Tensor, torch::Tensor> FusedBilateralNCCBackwardCUDA(
+	const torch::Tensor& gray_ref,
+	const torch::Tensor& gray_nei,
+	const torch::Tensor& uv_ref,
+	const torch::Tensor& offsets,
+	const torch::Tensor& K_ref_inv,
+	const torch::Tensor& K_nei,
+	const torch::Tensor& R_rel,
+	const torch::Tensor& t_rel,
+	const torch::Tensor& n_cam_ref,
+	const torch::Tensor& d_plane,
+	const torch::Tensor& w_geo,
+	const torch::Tensor& valid_mask,
+	const torch::Tensor& dL_dresid,
+	const int center_idx,
+	const bool bilateral,
+	const float sigma_color,
+	const bool ncc_square,
+	const float eps);
+
+void SparseAdamStepCUDA(
+	torch::Tensor& param,
+	const torch::Tensor& grad,
+	torch::Tensor& exp_avg,
+	torch::Tensor& exp_avg_sq,
+	const torch::Tensor& visible,
+	const int64_t step,
+	const float lr,
+	const float beta1,
+	const float beta2,
+	const float eps);
 
 // Forward-only GGGS transmittance point query for Marching Tetrahedra.
 // Returns (num_rendered, transmittance [PN] float32, inside [PN] bool).

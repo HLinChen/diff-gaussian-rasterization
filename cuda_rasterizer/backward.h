@@ -103,7 +103,13 @@ namespace BACKWARD
 		const bool return_median_depth,
 		// --- GGGS analytic ray-plane normal -------------------------------
 		const float3* dL_dray_plane_normals,
-		const bool use_analytic_normal);
+		const bool use_analytic_normal,
+		// --- Split SH (zero-copy features_dc + features_rest) -------------
+		const float* sh_dc = nullptr,
+		const float* sh_rest = nullptr,
+		int M_rest = 0,
+		float* dL_dsh_dc = nullptr,
+		float* dL_dsh_rest = nullptr);
 }
 
 #endif

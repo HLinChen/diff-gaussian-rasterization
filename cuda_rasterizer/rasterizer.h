@@ -62,7 +62,11 @@ namespace CudaRasterizer
 			// blended into out_color[NORMAL_OFFSET..] is derived from the ray
 			// plane instead of being taken from `normals_precomp`.
 			const bool use_analytic_normal = false,
-			bool debug = false);
+			bool debug = false,
+			const float* sh_dc = nullptr,
+			const float* sh_rest = nullptr,
+			int M_rest = 0,
+			const bool geo_only = false);
 
 		// overload forward 
 		static int forwardCount(
@@ -221,7 +225,12 @@ namespace CudaRasterizer
 			const bool median_depth_opacity_grad,
 			const bool median_depth_densify_grad,
 			const bool use_analytic_normal,
-			bool debug);
+			bool debug,
+			const float* sh_dc = nullptr,
+			const float* sh_rest = nullptr,
+			int M_rest = 0,
+			float* dL_dsh_dc = nullptr,
+			float* dL_dsh_rest = nullptr);
 	};
 };
 

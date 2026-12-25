@@ -24,4 +24,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("count_gaussians", &CountGaussiansCUDA);
   m.def("visi_gaussians", &VisiGaussiansCUDA);
   m.def("visi_gaussians_acc", &VisiGaussiansAccCUDA);
+  m.def("compute_3d_filter", &Compute3DFilterCUDA);
+  m.def("fused_bilateral_ncc_forward", &FusedBilateralNCCForwardCUDA);
+  m.def("fused_bilateral_ncc_backward", &FusedBilateralNCCBackwardCUDA);
+  m.def("sparse_adam_step", &SparseAdamStepCUDA);
 }

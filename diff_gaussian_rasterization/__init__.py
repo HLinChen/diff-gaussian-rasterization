@@ -155,7 +155,13 @@ def rasterize_gaussians(
     dirs,
     inside,
     raster_settings,
+    sh_dc=None,
+    sh_rest=None,
 ):
+    if sh_dc is None:
+        sh_dc = torch.Tensor([])
+    if sh_rest is None:
+        sh_rest = torch.Tensor([])
     if raster_settings.f_count == 0:
         return _RasterizeGaussians.apply(
             means3D,
@@ -172,6 +178,8 @@ def rasterize_gaussians(
             dirs,
             inside,
             raster_settings,
+            sh_dc,
+            sh_rest,
         )
     elif raster_settings.f_count == 1:
         return _RasterizeGaussians.forward_count(
@@ -229,6 +237,8 @@ class _RasterizeGaussians(torch.autograd.Function):
         dirs,
         inside,
         raster_settings,
+        sh_dc,
+        sh_rest,
     ):
 
         # Restructure arguments the way that the C++ lib expects them
@@ -328,6 +338,9 @@ class _RasterizeGaussians(torch.autograd.Function):
                 raster_settings.return_median_depth,
                 raster_settings.kernel_size,
                 raster_settings.use_analytic_normal,
+                sh_dc,
+                sh_rest,
+                raster_settings.geo_only,
             )
             if raster_settings.debug:
                 cpu_args = cpu_deep_copy_tuple(args) # Copy them before they can be corrupted
@@ -343,7 +356,7 @@ class _RasterizeGaussians(torch.autograd.Function):
         ctx.raster_settings = raster_settings
         ctx.num_rendered = num_rendered
         depth, alpha = outmap[3:4], outmap[7:8]
-        ctx.save_for_backward(colors_precomp, normals_precomp, semantics_precomp, means3D, scales, rotations, cov3Ds_precomp, radii, sh, geomBuffer, binningBuffer, imgBuffer, alpha, depth, dirs, inside, median_valid)
+        ctx.save_for_backward(colors_precomp, normals_precomp, semantics_precomp, means3D, scales, rotations, cov3Ds_precomp, radii, sh, geomBuffer, binningBuffer, imgBuffer, alpha, depth, dirs, inside, median_valid, sh_dc, sh_rest)
 
         if raster_settings.f_count == 1:
             return gaussians_count, important_score, color, radii
@@ -522,7 +535,9 @@ class _RasterizeGaussians(torch.autograd.Function):
         # Restore necessary values from context
         num_rendered = ctx.num_rendered
         raster_settings = ctx.raster_settings
-        colors_precomp, normals_precomp, semantics_precomp, means3D, scales, rotations, cov3Ds_precomp, radii, sh, geomBuffer, binningBuffer, imgBuffer, alpha, depth, dirs, inside, median_valid = ctx.saved_tensors
+        if raster_settings.geo_only:
+            raise RuntimeError("geo_only=True is forward-only and does not support backward()")
+        colors_precomp, normals_precomp, semantics_precomp, means3D, scales, rotations, cov3Ds_precomp, radii, sh, geomBuffer, binningBuffer, imgBuffer, alpha, depth, dirs, inside, median_valid, sh_dc, sh_rest = ctx.saved_tensors
 
         grad_median_depth = rest[0] if len(rest) > 0 else None
         if raster_settings.return_median_depth and grad_median_depth is not None:
@@ -566,25 +581,27 @@ class _RasterizeGaussians(torch.autograd.Function):
                 raster_settings.median_depth_opacity_grad,
                 raster_settings.median_depth_densify_grad,
                 raster_settings.kernel_size,
-                raster_settings.use_analytic_normal)
+                raster_settings.use_analytic_normal,
+                sh_dc,
+                sh_rest)
 
         # Compute gradients for relevant tensors by invoking backward method
         if raster_settings.debug:
             cpu_args = cpu_deep_copy_tuple(args) # Copy them before they can be corrupted
             try:
-                grad_means2D, grad_means2D_densify, grad_colors_precomp, grad_normals_precomp, grad_semantics_precomp, grad_opacities, grad_means3D, grad_cov3Ds_precomp, grad_sh, grad_scales, grad_rotations = _C.rasterize_gaussians_backward(*args)
+                grad_means2D, grad_means2D_densify, grad_colors_precomp, grad_normals_precomp, grad_semantics_precomp, grad_opacities, grad_means3D, grad_cov3Ds_precomp, grad_sh, grad_scales, grad_rotations, grad_sh_dc, grad_sh_rest = _C.rasterize_gaussians_backward(*args)
             except Exception as ex:
                 torch.save(cpu_args, "snapshot_bw.dump")
                 print("\nAn error occured in backward. Writing snapshot_bw.dump for debugging.\n")
                 raise ex
         else:
-            grad_means2D, grad_means2D_densify, grad_colors_precomp, grad_normals_precomp, grad_semantics_precomp, grad_opacities, grad_means3D, grad_cov3Ds_precomp, grad_sh, grad_scales, grad_rotations = _C.rasterize_gaussians_backward(*args)
+            grad_means2D, grad_means2D_densify, grad_colors_precomp, grad_normals_precomp, grad_semantics_precomp, grad_opacities, grad_means3D, grad_cov3Ds_precomp, grad_sh, grad_scales, grad_rotations, grad_sh_dc, grad_sh_rest = _C.rasterize_gaussians_backward(*args)
 
         grads = (
             grad_means3D,
             grad_means2D,
             grad_means2D_densify,
-            grad_sh,
+            grad_sh if grad_sh.numel() > 0 else None,
             grad_colors_precomp,
             grad_normals_precomp,
             grad_semantics_precomp, # .unsqueeze(1)
@@ -595,6 +612,8 @@ class _RasterizeGaussians(torch.autograd.Function):
             None,
             None,
             None,
+            grad_sh_dc if grad_sh_dc.numel() > 0 else None,
+            grad_sh_rest if grad_sh_rest.numel() > 0 else None,
         )
 
         return grads
@@ -646,6 +665,9 @@ class GaussianRasterizationSettings(NamedTuple):
     # therefore still receives a gradient; pass it as before.  If it is omitted
     # entirely, the analytic normal drives the depth too.
     use_analytic_normal : bool = False
+    # Forward-only geometry-only fast path (skips SH/RGB/normal/semantic blending,
+    # keeping exact depth/alpha/median_depth/median_valid for detached neighbor views).
+    geo_only : bool = False
 
 class GaussianRasterizer(nn.Module):
     def __init__(self, raster_settings):
@@ -678,18 +700,26 @@ class GaussianRasterizer(nn.Module):
             cov3D_precomp, self.raster_settings)
         return transmittance, inside
 
-    def forward(self, means3D, means2D, means2D_densify, opacities, shs = None, colors_precomp = None, normals_precomp=None, semantics_precomp = None, scales = None, rotations = None, cov3D_precomp = None, dirs=None, inside=None):
+    def forward(self, means3D, means2D, means2D_densify, opacities, shs = None, colors_precomp = None, normals_precomp=None, semantics_precomp = None, scales = None, rotations = None, cov3D_precomp = None, dirs=None, inside=None, sh_dc=None, sh_rest=None):
         
         raster_settings = self.raster_settings
 
-        if (shs is None and colors_precomp is None) or (shs is not None and colors_precomp is not None):
-            raise Exception('Please provide excatly one of either SHs or precomputed colors!')
+        if not raster_settings.geo_only:
+            has_shs = shs is not None
+            has_split_sh = sh_dc is not None
+            has_colors = colors_precomp is not None
+            if int(has_shs) + int(has_split_sh) + int(has_colors) != 1:
+                raise Exception('Please provide exactly one of shs, (sh_dc, sh_rest), or colors_precomp!')
         
         if ((scales is None or rotations is None) and cov3D_precomp is None) or ((scales is not None or rotations is not None) and cov3D_precomp is not None):
             raise Exception('Please provide exactly one of either scale/rotation pair or precomputed 3D covariance!')
         
         if shs is None:
             shs = torch.Tensor([])
+        if sh_dc is None:
+            sh_dc = torch.Tensor([])
+        if sh_rest is None:
+            sh_rest = torch.Tensor([])
         if colors_precomp is None:
             colors_precomp = torch.Tensor([])
         
@@ -726,6 +756,8 @@ class GaussianRasterizer(nn.Module):
             dirs,
             inside,
             raster_settings,
+            sh_dc=sh_dc,
+            sh_rest=sh_rest,
         )
         
     #TODO(Kevin add counter version of forward)

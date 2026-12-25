@@ -52,7 +52,11 @@ namespace FORWARD
 		float3* ray_plane_normals,
 		const dim3 grid,
 		uint32_t* tiles_touched,
-		bool prefiltered);
+		bool prefiltered,
+		const float* sh_dc = nullptr,
+		const float* sh_rest = nullptr,
+		int M_rest = 0,
+		bool geo_only = false);
 
 	// Main rasterization method.
 	void render(
@@ -83,7 +87,8 @@ namespace FORWARD
 		float* median_dTdt,
 		const bool* inside,
 		const bool return_median_depth,
-		const bool use_analytic_normal);
+		const bool use_analytic_normal,
+		const bool geo_only = false);
 
 	// 
 

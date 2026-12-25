@@ -21,7 +21,11 @@ namespace cg = cooperative_groups;
 
 // Forward method for converting the input spherical harmonics
 // coefficients of each Gaussian to a simple RGB color.
-__device__ glm::vec3 computeColorFromSH(int idx, int deg, int max_coeffs, const glm::vec3* means, glm::vec3 campos, const float* shs, bool* clamped)
+__device__ glm::vec3 computeColorFromSH(
+	int idx, int deg, int max_coeffs,
+	const glm::vec3* means, glm::vec3 campos,
+	const float* shs, const float* sh_dc, const float* sh_rest, int M_rest,
+	bool* clamped)
 {
 	// The implementation is loosely based on code for 
 	// "Differentiable Point-Based Radiance Fields for 
@@ -30,37 +34,40 @@ __device__ glm::vec3 computeColorFromSH(int idx, int deg, int max_coeffs, const 
 	glm::vec3 dir = pos - campos;
 	dir = dir / glm::length(dir);
 
-	glm::vec3* sh = ((glm::vec3*)shs) + idx * max_coeffs;
-	glm::vec3 result = SH_C0 * sh[0];
+	const bool split = (sh_dc != nullptr);
+	const glm::vec3* sh_all = split ? nullptr : (((const glm::vec3*)shs) + idx * max_coeffs);
+	const glm::vec3 sh0 = split ? ((const glm::vec3*)sh_dc)[idx] : sh_all[0];
+	const glm::vec3* sh_r = split ? (((const glm::vec3*)sh_rest) + idx * M_rest) : (sh_all + 1);
+	glm::vec3 result = SH_C0 * sh0;
 
 	if (deg > 0)
 	{
 		float x = dir.x;
 		float y = dir.y;
 		float z = dir.z;
-		result = result - SH_C1 * y * sh[1] + SH_C1 * z * sh[2] - SH_C1 * x * sh[3];
+		result = result - SH_C1 * y * sh_r[0] + SH_C1 * z * sh_r[1] - SH_C1 * x * sh_r[2];
 
 		if (deg > 1)
 		{
 			float xx = x * x, yy = y * y, zz = z * z;
 			float xy = x * y, yz = y * z, xz = x * z;
 			result = result +
-				SH_C2[0] * xy * sh[4] +
-				SH_C2[1] * yz * sh[5] +
-				SH_C2[2] * (2.0f * zz - xx - yy) * sh[6] +
-				SH_C2[3] * xz * sh[7] +
-				SH_C2[4] * (xx - yy) * sh[8];
+				SH_C2[0] * xy * sh_r[3] +
+				SH_C2[1] * yz * sh_r[4] +
+				SH_C2[2] * (2.0f * zz - xx - yy) * sh_r[5] +
+				SH_C2[3] * xz * sh_r[6] +
+				SH_C2[4] * (xx - yy) * sh_r[7];
 
 			if (deg > 2)
 			{
 				result = result +
-					SH_C3[0] * y * (3.0f * xx - yy) * sh[9] +
-					SH_C3[1] * xy * z * sh[10] +
-					SH_C3[2] * y * (4.0f * zz - xx - yy) * sh[11] +
-					SH_C3[3] * z * (2.0f * zz - 3.0f * xx - 3.0f * yy) * sh[12] +
-					SH_C3[4] * x * (4.0f * zz - xx - yy) * sh[13] +
-					SH_C3[5] * z * (xx - yy) * sh[14] +
-					SH_C3[6] * x * (xx - 3.0f * yy) * sh[15];
+					SH_C3[0] * y * (3.0f * xx - yy) * sh_r[8] +
+					SH_C3[1] * xy * z * sh_r[9] +
+					SH_C3[2] * y * (4.0f * zz - xx - yy) * sh_r[10] +
+					SH_C3[3] * z * (2.0f * zz - 3.0f * xx - 3.0f * yy) * sh_r[11] +
+					SH_C3[4] * x * (4.0f * zz - xx - yy) * sh_r[12] +
+					SH_C3[5] * z * (xx - yy) * sh_r[13] +
+					SH_C3[6] * x * (xx - 3.0f * yy) * sh_r[14];
 			}
 		}
 	}
@@ -71,7 +78,7 @@ __device__ glm::vec3 computeColorFromSH(int idx, int deg, int max_coeffs, const 
 	clamped[3 * idx + 0] = (result.x < 0);
 	clamped[3 * idx + 1] = (result.y < 0);
 	clamped[3 * idx + 2] = (result.z < 0);
-	return glm::max(result, 0.0f);
+	return glm::vec3(fmaxf(result.x, 0.0f), fmaxf(result.y, 0.0f), fmaxf(result.z, 0.0f));
 }
 
 // computeCov2D / computeCov3D used to be defined here.  They now live (verbatim)
@@ -110,7 +117,11 @@ __global__ void preprocessCUDA(int P, int D, int M,
 	float3* ray_plane_normals,
 	const dim3 grid,
 	uint32_t* tiles_touched,
-	bool prefiltered)
+	bool prefiltered,
+	const float* sh_dc,
+	const float* sh_rest,
+	int M_rest,
+	bool geo_only)
 {
 	auto idx = cg::this_grid().thread_rank(); // global index
 	if (idx >= P)
@@ -161,10 +172,19 @@ __global__ void preprocessCUDA(int P, int D, int M,
 	// 2D covariance matrix). Use extent to compute a bounding rectangle
 	// of screen-space tiles that this Gaussian overlaps with. Quit if
 	// rectangle covers 0 tiles. 
+	// Exact lossless analytical bounding radius matching the alpha < 1/255 cutoff
+	// in renderCUDA & BACKWARD::renderCUDA: any pixel outside sigma_mult * sqrt(lambda_max)
+	// has con_o.w * exp(power) < 1/255 and is guaranteed to be skipped.
+	const float op_eff = opacities[idx] * coef;
+	if (op_eff < 1.0f / 255.0f)
+		return;
+	const float sigma_mult = fminf(3.0f, sqrtf(fmaxf(0.0f, 2.0f * logf(255.0f * op_eff))));
 	float mid = 0.5f * (cov.x + cov.z);
 	float lambda1 = mid + sqrt(max(0.1f, mid * mid - det));
 	float lambda2 = mid - sqrt(max(0.1f, mid * mid - det));
-	float my_radius = ceil(3.f * sqrt(max(lambda1, lambda2)));
+	float my_radius = ceil(sigma_mult * sqrt(max(lambda1, lambda2)));
+	if (my_radius <= 0.0f)
+		return;
 	float2 point_image = { ndc2Pix(p_proj.x, W), ndc2Pix(p_proj.y, H) };
 	uint2 rect_min, rect_max;
 	getRect(point_image, my_radius, rect_min, rect_max, grid);
@@ -172,10 +192,10 @@ __global__ void preprocessCUDA(int P, int D, int M,
 		return;
 
 	// If colors have been precomputed, use them, otherwise convert
-	// spherical harmonics coefficients to RGB color.
-	if (colors_precomp == nullptr)
+	// spherical harmonics coefficients to RGB color (skipped in geo_only mode).
+	if (!geo_only && colors_precomp == nullptr)
 	{
-		glm::vec3 result = computeColorFromSH(idx, D, M, (glm::vec3*)orig_points, *cam_pos, shs, clamped);
+		glm::vec3 result = computeColorFromSH(idx, D, M, (glm::vec3*)orig_points, *cam_pos, shs, sh_dc, sh_rest, M_rest, clamped);
 		rgb[idx * C + 0] = result.x;
 		rgb[idx * C + 1] = result.y;
 		rgb[idx * C + 2] = result.z;
@@ -218,7 +238,7 @@ __global__ void preprocessCUDA(int P, int D, int M,
 // Main rasterization method. Collaboratively works on one tile per
 // block, each thread treats one pixel. Alternates between fetching 
 // and rasterizing data.
-template <uint32_t CHANNELS, uint32_t OBJECTS, bool MEDIAN, bool ANALYTIC_NORMAL>
+template <uint32_t CHANNELS, uint32_t OBJECTS, bool MEDIAN, bool ANALYTIC_NORMAL, bool GEO_ONLY>
 __global__ void __launch_bounds__(BLOCK_X * BLOCK_Y)
 renderCUDA(
 	const uint2* __restrict__ ranges,
@@ -423,25 +443,31 @@ renderCUDA(
 			}
 
 			// Eq. (3) from 3D Gaussian splatting paper.
-			for (int ch = 0; ch < CHANNELS; ch++)
-				C[ch] += features[collected_id[j] * CHANNELS + ch] * w;
+			if (!GEO_ONLY)
+			{
+				for (int ch = 0; ch < CHANNELS; ch++)
+					C[ch] += features[collected_id[j] * CHANNELS + ch] * w;
 
-			if (obj_features != nullptr) {
-				for (int ch = 0; ch < OBJECTS; ch++){
-					O[ch] += obj_features[collected_id[j] * OBJECTS + ch] * w;}
+				if (obj_features != nullptr) {
+					for (int ch = 0; ch < OBJECTS; ch++){
+						O[ch] += obj_features[collected_id[j] * OBJECTS + ch] * w;}
+				}
 			}
 			weight += w;
 
 			if (inside_g){
 				D += depth * w;
-				if (NUM_DEPTH2) {
-					const float depth_ndc = (FAR_PLANE * depth - FAR_PLANE * NEAR_PLANE) / ((FAR_PLANE - NEAR_PLANE) * depth);
-					dist1 += depth_ndc * w;
-					dist2 += depth_ndc * depth_ndc * w;
-				}
+				if (!GEO_ONLY)
+				{
+					if (NUM_DEPTH2) {
+						const float depth_ndc = (FAR_PLANE * depth - FAR_PLANE * NEAR_PLANE) / ((FAR_PLANE - NEAR_PLANE) * depth);
+						dist1 += depth_ndc * w;
+						dist2 += depth_ndc * depth_ndc * w;
+					}
 
-				for (int ch = 0; ch < 3; ch++)
-					N[ch] += index(normal_out, ch) * w;
+					for (int ch = 0; ch < 3; ch++)
+						N[ch] += index(normal_out, ch) * w;
+				}
 			}
 
 			if (MEDIAN)
@@ -567,9 +593,6 @@ renderCUDA(
 				in_range = in_range && (T_p[0] >= 0.5f) && (T_p[MEDIAN_SPLIT] <= 0.5f);
 			}
 
-			// Pick the sub-interval that brackets 0.5 (== the last sample that
-			// is still >= 0.5).  Written as a fully unrolled select so that
-			// T_p never needs dynamic indexing and can stay in registers.
 			int start_id = 0;
 			T_lo = T_p[0];
 			T_hi = T_p[1];
@@ -658,30 +681,36 @@ renderCUDA(
 		n_contrib[pix_id] = last_contributor;
 		float mean_depth = D / weight;
 
-		for (int ch = 0; ch < CHANNELS; ch++)
-			out_color[ch * H * W + pix_id] = C[ch] + T * bg_color[ch];
+		if (!GEO_ONLY)
+		{
+			for (int ch = 0; ch < CHANNELS; ch++)
+				out_color[ch * H * W + pix_id] = C[ch] + T * bg_color[ch];
+		}
 
 		// depth, normal, alpha, object
 		out_color[DEPTH_OFFSET * H * W + pix_id] = mean_depth;
 		out_color[ALPHA_OFFSET * H * W + pix_id] = weight;
-		for (int ch = 0; ch < 3; ch++)
-			out_color[(NORMAL_OFFSET + ch) * H * W + pix_id] = N[ch] / weight;
-		if (obj_features != nullptr) {
-			for (int ch = 0; ch < OBJECTS; ch++){
-				out_color[(OBJECT_OFFSET + ch) * H * W + pix_id] = O[ch];}
-		}
-		if (NUM_DIST) {
-			// add the background 
-			const float distortion_before_normalized = distortion;
-			// normalize
-			distortion /= (1 - T) * (1 - T) + 1e-7;
-			final_T[pix_id + H * W] = dist1;
-			final_T[pix_id + 2 * H * W] = dist2;
-			out_color[DISTORTION_OFFSET * H * W + pix_id] = distortion;
-		}
-		if (NUM_DEPTH2) {
-			out_color[DEPTH2_OFFSET * H * W + pix_id] = dist1;
-			out_color[(DEPTH2_OFFSET + 1) * H * W + pix_id] = dist2;
+		if (!GEO_ONLY)
+		{
+			for (int ch = 0; ch < 3; ch++)
+				out_color[(NORMAL_OFFSET + ch) * H * W + pix_id] = N[ch] / weight;
+			if (obj_features != nullptr) {
+				for (int ch = 0; ch < OBJECTS; ch++){
+					out_color[(OBJECT_OFFSET + ch) * H * W + pix_id] = O[ch];}
+			}
+			if (NUM_DIST) {
+				// add the background 
+				const float distortion_before_normalized = distortion;
+				// normalize
+				distortion /= (1 - T) * (1 - T) + 1e-7;
+				final_T[pix_id + H * W] = dist1;
+				final_T[pix_id + 2 * H * W] = dist2;
+				out_color[DISTORTION_OFFSET * H * W + pix_id] = distortion;
+			}
+			if (NUM_DEPTH2) {
+				out_color[DEPTH2_OFFSET * H * W + pix_id] = dist1;
+				out_color[(DEPTH2_OFFSET + 1) * H * W + pix_id] = dist2;
+			}
 		}
 		if (MEDIAN) {
 			// camera-z depth, same convention as out_color[DEPTH_OFFSET]
@@ -1079,10 +1108,11 @@ void FORWARD::render(
 	float* median_dTdt,
 	const bool* inside,
 	const bool return_median_depth,
-	const bool use_analytic_normal)
+	const bool use_analytic_normal,
+	const bool geo_only)
 {
-#define RENDER_CUDA_CALL(MEDIAN_FLAG, ANALYTIC_FLAG)                                     \
-	renderCUDA<NUM_CHANNELS, NUM_OBJECTS, MEDIAN_FLAG, ANALYTIC_FLAG> << <grid, block >> > ( \
+#define RENDER_CUDA_CALL(MEDIAN_FLAG, ANALYTIC_FLAG, GEO_FLAG)                                      \
+	renderCUDA<NUM_CHANNELS, NUM_OBJECTS, MEDIAN_FLAG, ANALYTIC_FLAG, GEO_FLAG> << <grid, block >> > ( \
 		ranges,                                                            \
 		point_list,                                                        \
 		W, H,                                                              \
@@ -1108,19 +1138,36 @@ void FORWARD::render(
 		median_dTdt,                                                       \
 		inside)
 
-	if (return_median_depth)
+	if (geo_only)
+	{
+		if (return_median_depth)
+		{
+			if (use_analytic_normal)
+				RENDER_CUDA_CALL(true, true, true);
+			else
+				RENDER_CUDA_CALL(true, false, true);
+		}
+		else
+		{
+			if (use_analytic_normal)
+				RENDER_CUDA_CALL(false, true, true);
+			else
+				RENDER_CUDA_CALL(false, false, true);
+		}
+	}
+	else if (return_median_depth)
 	{
 		if (use_analytic_normal)
-			RENDER_CUDA_CALL(true, true);
+			RENDER_CUDA_CALL(true, true, false);
 		else
-			RENDER_CUDA_CALL(true, false);
+			RENDER_CUDA_CALL(true, false, false);
 	}
 	else
 	{
 		if (use_analytic_normal)
-			RENDER_CUDA_CALL(false, true);
+			RENDER_CUDA_CALL(false, true, false);
 		else
-			RENDER_CUDA_CALL(false, false);
+			RENDER_CUDA_CALL(false, false, false);
 	}
 
 #undef RENDER_CUDA_CALL
@@ -1236,7 +1283,11 @@ void FORWARD::preprocess(int P, int D, int M,
 	float3* ray_plane_normals,
 	const dim3 grid,
 	uint32_t* tiles_touched,
-	bool prefiltered)
+	bool prefiltered,
+	const float* sh_dc,
+	const float* sh_rest,
+	int M_rest,
+	bool geo_only)
 {
 	preprocessCUDA<NUM_CHANNELS> << <(P + 255) / 256, 256 >> > (
 		P, D, M,
@@ -1268,6 +1319,10 @@ void FORWARD::preprocess(int P, int D, int M,
 		ray_plane_normals,
 		grid,
 		tiles_touched,
-		prefiltered
+		prefiltered,
+		sh_dc,
+		sh_rest,
+		M_rest,
+		geo_only
 		);
 }

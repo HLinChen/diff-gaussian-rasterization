@@ -269,7 +269,11 @@ int CudaRasterizer::Rasterizer::forward(
 	const bool* inside,
 	const bool return_median_depth,
 	const bool use_analytic_normal,
-	bool debug)
+	bool debug,
+	const float* sh_dc,
+	const float* sh_rest,
+	int M_rest,
+	const bool geo_only)
 {
 	const float focal_y = height / (2.0f * tan_fovy);
 	const float focal_x = width / (2.0f * tan_fovx);
@@ -328,7 +332,11 @@ int CudaRasterizer::Rasterizer::forward(
 		use_analytic_normal ? geomState.ray_plane_normals : nullptr,
 		tile_grid,
 		geomState.tiles_touched,
-		prefiltered
+		prefiltered,
+		sh_dc,
+		sh_rest,
+		M_rest,
+		geo_only
 	), debug)
 
 	// Compute prefix sum over full list of touched tile counts by Gaussians
@@ -407,7 +415,8 @@ int CudaRasterizer::Rasterizer::forward(
 		imgState.median_dTdt,
 		inside,
 		return_median_depth,
-		use_analytic_normal), debug);
+		use_analytic_normal,
+		geo_only), debug);
 
 	return num_rendered;
 }
@@ -669,7 +678,12 @@ void CudaRasterizer::Rasterizer::backward(
 	const bool median_depth_opacity_grad,
 	const bool median_depth_densify_grad,
 	const bool use_analytic_normal,
-	bool debug)
+	bool debug,
+	const float* sh_dc,
+	const float* sh_rest,
+	int M_rest,
+	float* dL_dsh_dc,
+	float* dL_dsh_rest)
 {
 	GeometryState geomState = GeometryState::fromChunk(geom_buffer, P);
 	BinningState binningState = BinningState::fromChunk(binning_buffer, R);
@@ -775,7 +789,12 @@ void CudaRasterizer::Rasterizer::backward(
 		(const float4*)dL_dray_planes,
 		return_median_depth,
 		(const float3*)dL_dray_plane_normals,
-		use_analytic_normal), debug)
+		use_analytic_normal,
+		sh_dc,
+		sh_rest,
+		M_rest,
+		dL_dsh_dc,
+		dL_dsh_rest), debug)
 }
 
 
