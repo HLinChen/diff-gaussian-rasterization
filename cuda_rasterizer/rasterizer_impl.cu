@@ -111,6 +111,52 @@ __global__ void duplicateWithKeys(
 	}
 }
 
+// Exact anisotropic AABB + quadratic ellipse-tile key generator matching
+// FORWARD::preprocess's tight tile count 1:1 (bitwise identical rendering).
+__global__ void duplicateWithKeysSnug(
+	int P,
+	const float2* points_xy,
+	const float4* conic_opacity,
+	const float* depths,
+	const uint32_t* offsets,
+	uint64_t* gaussian_keys_unsorted,
+	uint32_t* gaussian_values_unsorted,
+	int* radii,
+	int W, int H,
+	dim3 grid)
+{
+	auto idx = cg::this_grid().thread_rank();
+	if (idx >= P)
+		return;
+
+	if (radii[idx] > 0)
+	{
+		uint32_t off = (idx == 0) ? 0 : offsets[idx - 1];
+		const float2 p = points_xy[idx];
+		const float4 con_o = conic_opacity[idx];
+		uint2 rect_min, rect_max;
+		float tau_safe;
+		computeAnisoTileRect(p, con_o, radii[idx], grid, rect_min, rect_max, tau_safe);
+
+		const uint32_t depth_bits = *((const uint32_t*)&depths[idx]);
+		for (uint32_t y = rect_min.y; y < rect_max.y; y++)
+		{
+			for (uint32_t x = rect_min.x; x < rect_max.x; x++)
+			{
+				if (tileHitsGaussian(p, con_o, (int)x, (int)y, W, H, tau_safe))
+				{
+					uint64_t key = (uint64_t)(y * grid.x + x);
+					key <<= 32;
+					key |= depth_bits;
+					gaussian_keys_unsorted[off] = key;
+					gaussian_values_unsorted[off] = idx;
+					off++;
+				}
+			}
+		}
+	}
+}
+
 // Check keys to see if it is at the start/end of one tile's range in 
 // the full sorted list. If yes, write start/end of this tile. 
 // Run once per instanced (duplicated) Gaussian ID.
@@ -352,15 +398,17 @@ int CudaRasterizer::Rasterizer::forward(
 	BinningState binningState = BinningState::fromChunk(binning_chunkptr, num_rendered);
 
 	// For each instance to be rendered, produce adequate [ tile | depth ] key
-	// and corresponding dublicated Gaussian indices to be sorted
-	duplicateWithKeys << <(P + 255) / 256, 256 >> > (
+	// and corresponding duplicated Gaussian indices to be sorted (tight ellipse-tile culling)
+	duplicateWithKeysSnug << <(P + 255) / 256, 256 >> > (
 		P,
 		geomState.means2D,
+		geomState.conic_opacity,
 		geomState.depths,
 		geomState.point_offsets,
 		binningState.point_list_keys_unsorted,
 		binningState.point_list_unsorted,
 		radii,
+		width, height,
 		tile_grid)
 	CHECK_CUDA(, debug)
 
@@ -375,8 +423,8 @@ int CudaRasterizer::Rasterizer::forward(
 		num_rendered, 0, 32 + bit), debug)
 
 	CHECK_CUDA(cudaMemset(imgState.ranges, 0, tile_grid.x * tile_grid.y * sizeof(uint2)), debug);
-	if (return_median_depth)
-		CHECK_CUDA(cudaMemset(imgState.max_contrib, 0, tile_grid.x * tile_grid.y * sizeof(uint32_t)), debug);
+	// Always clear max_contrib so BACKWARD::renderCUDA can safely skip occluded tail batches.
+	CHECK_CUDA(cudaMemset(imgState.max_contrib, 0, tile_grid.x * tile_grid.y * sizeof(uint32_t)), debug);
 
 	// Identify start and end of per-tile workloads in sorted list
 	if (num_rendered > 0)

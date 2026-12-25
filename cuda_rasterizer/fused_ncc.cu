@@ -104,9 +104,10 @@ __device__ __forceinline__ void computeHomography(
     }
 }
 
+template<int TP>
 __global__ void fusedBilateralNCCForwardKernel(
     const int Ns,
-    const int P,
+    const int P_in,
     const int center_idx,
     const int H_r, const int W_r,
     const int H_n, const int W_n,
@@ -131,6 +132,8 @@ __global__ void fusedBilateralNCCForwardKernel(
     float* __restrict__ out_resid,        // [Ns]
     uint8_t* __restrict__ out_valid)      // [Ns]
 {
+    const int P = (TP > 0) ? TP : P_in;
+    constexpr int ARR_P = (TP > 0) ? TP : MAX_PATCH_P;
     __shared__ float s_off_u[MAX_PATCH_P];
     __shared__ float s_off_v[MAX_PATCH_P];
     __shared__ float s_Kr_inv[9];
@@ -172,8 +175,8 @@ __global__ void fusedBilateralNCCForwardKernel(
     float H[9];
     computeHomography(s_Kn, s_Kr_inv, s_R, s_t, nx, ny, nz, dp, eps, H);
 
-    float ref_vals[MAX_PATCH_P];
-    float nei_vals[MAX_PATCH_P];
+    float ref_vals[ARR_P];
+    float nei_vals[ARR_P];
 
     bool ok = true;
     for (int p = 0; p < P; ++p) {
@@ -215,7 +218,7 @@ __global__ void fusedBilateralNCCForwardKernel(
     }
 
     // Bilateral weights (from detached reference grayscale)
-    float w_arr[MAX_PATCH_P];
+    float w_arr[ARR_P];
     float w_sum = 0.0f;
     const bool use_bilat = bilateral && (sigma_color > 0.0f);
     const float inv_2sig2 = use_bilat ? (1.0f / (2.0f * sigma_color * sigma_color + 1e-12f)) : 0.0f;
@@ -278,9 +281,10 @@ __global__ void fusedBilateralNCCForwardKernel(
     out_valid[idx] = 1;
 }
 
+template<int TP>
 __global__ void fusedBilateralNCCBackwardKernel(
     const int Ns,
-    const int P,
+    const int P_in,
     const int center_idx,
     const int H_r, const int W_r,
     const int H_n, const int W_n,
@@ -304,6 +308,8 @@ __global__ void fusedBilateralNCCBackwardKernel(
     float* __restrict__ dL_dn_cam_ref,    // [Ns, 3]
     float* __restrict__ dL_dd_plane)      // [Ns]
 {
+    const int P = (TP > 0) ? TP : P_in;
+    constexpr int ARR_P = (TP > 0) ? TP : MAX_PATCH_P;
     __shared__ float s_off_u[MAX_PATCH_P];
     __shared__ float s_off_v[MAX_PATCH_P];
     __shared__ float s_Kr_inv[9];
@@ -356,13 +362,11 @@ __global__ void fusedBilateralNCCBackwardKernel(
     float H[9];
     computeHomography(s_Kn, s_Kr_inv, s_R, s_t, nx, ny, nz, dp, eps, H);
 
-    float ref_vals[MAX_PATCH_P];
-    float nei_vals[MAX_PATCH_P];
-    float dI_du[MAX_PATCH_P];
-    float dI_dv[MAX_PATCH_P];
-    float qz_arr[MAX_PATCH_P];
-    float un_arr[MAX_PATCH_P];
-    float vn_arr[MAX_PATCH_P];
+    // Recompute qz/un/vn in the second pass instead of storing 3 extra arrays (-768 B/thread).
+    float ref_vals[ARR_P];
+    float nei_vals[ARR_P];
+    float dI_du[ARR_P];
+    float dI_dv[ARR_P];
 
     for (int p = 0; p < P; ++p) {
         float ur = u0 + s_off_u[p];
@@ -370,16 +374,14 @@ __global__ void fusedBilateralNCCBackwardKernel(
         float qx = H[0] * ur + H[1] * vr + H[2];
         float qy = H[3] * ur + H[4] * vr + H[5];
         float qz = H[6] * ur + H[7] * vr + H[8];
+        float inv_qz = 1.0f / qz;
         float un = qx / qz;
         float vn = qy / qz;
         ref_vals[p] = sampleBilinearGray(gray_ref, H_r, W_r, ur, vr);
         sampleBilinearGrayWithGrad(gray_nei, H_n, W_n, un, vn, nei_vals[p], dI_du[p], dI_dv[p]);
-        qz_arr[p] = qz;
-        un_arr[p] = un;
-        vn_arr[p] = vn;
     }
 
-    float w_arr[MAX_PATCH_P];
+    float w_arr[ARR_P];
     float w_sum = 0.0f;
     const bool use_bilat = bilateral && (sigma_color > 0.0f);
     const float inv_2sig2 = use_bilat ? (1.0f / (2.0f * sigma_color * sigma_color + 1e-12f)) : 0.0f;
@@ -453,13 +455,19 @@ __global__ void fusedBilateralNCCBackwardKernel(
         float dL_dun = dL_db * dI_du[p];
         float dL_dvn = dL_db * dI_dv[p];
 
-        float inv_qz = 1.0f / qz_arr[p];
-        float dL_dqx = dL_dun * inv_qz;
-        float dL_dqy = dL_dvn * inv_qz;
-        float dL_dqz = -(dL_dun * un_arr[p] + dL_dvn * vn_arr[p]) * inv_qz;
-
         float ur = u0 + s_off_u[p];
         float vr = v0 + s_off_v[p];
+        float qx = H[0] * ur + H[1] * vr + H[2];
+        float qy = H[3] * ur + H[4] * vr + H[5];
+        float qz = H[6] * ur + H[7] * vr + H[8];
+        float inv_qz = 1.0f / qz;
+        float un = qx / qz;
+        float vn = qy / qz;
+
+        float dL_dqx = dL_dun * inv_qz;
+        float dL_dqy = dL_dvn * inv_qz;
+        float dL_dqz = -(dL_dun * un + dL_dvn * vn) * inv_qz;
+
         dH[0] += dL_dqx * ur; dH[1] += dL_dqx * vr; dH[2] += dL_dqx;
         dH[3] += dL_dqy * ur; dH[4] += dL_dqy * vr; dH[5] += dL_dqy;
         dH[6] += dL_dqz * ur; dH[7] += dL_dqz * vr; dH[8] += dL_dqz;
@@ -551,23 +559,29 @@ std::tuple<torch::Tensor, torch::Tensor> FusedBilateralNCCForwardCUDA(
 
     if (Ns > 0) {
         const int blocks = (Ns + NCC_THREADS - 1) / NCC_THREADS;
-        fusedBilateralNCCForwardKernel<<<blocks, NCC_THREADS>>>(
-            Ns, P, center_idx, H_r, W_r, H_n, W_n,
-            gray_ref.contiguous().data_ptr<float>(),
-            gray_nei.contiguous().data_ptr<float>(),
-            uv_ref.contiguous().data_ptr<float>(),
-            offsets.contiguous().data_ptr<float>(),
-            K_ref_inv.contiguous().data_ptr<float>(),
-            K_nei.contiguous().data_ptr<float>(),
-            R_rel.contiguous().data_ptr<float>(),
-            t_rel.contiguous().data_ptr<float>(),
-            n_cam_ref.contiguous().data_ptr<float>(),
-            d_plane.contiguous().data_ptr<float>(),
-            w_geo.contiguous().data_ptr<float>(),
-            geo_ok.contiguous().data_ptr<bool>(),
-            bilateral, sigma_color, ncc_min_corr, ncc_min_var, ncc_square, eps,
-            out_resid.data_ptr<float>(),
-            out_valid.data_ptr<uint8_t>());
+#define LAUNCH_NCC_FWD(TP_VAL) \
+        fusedBilateralNCCForwardKernel<TP_VAL><<<blocks, NCC_THREADS>>>( \
+            Ns, P, center_idx, H_r, W_r, H_n, W_n, \
+            gray_ref.contiguous().data_ptr<float>(), \
+            gray_nei.contiguous().data_ptr<float>(), \
+            uv_ref.contiguous().data_ptr<float>(), \
+            offsets.contiguous().data_ptr<float>(), \
+            K_ref_inv.contiguous().data_ptr<float>(), \
+            K_nei.contiguous().data_ptr<float>(), \
+            R_rel.contiguous().data_ptr<float>(), \
+            t_rel.contiguous().data_ptr<float>(), \
+            n_cam_ref.contiguous().data_ptr<float>(), \
+            d_plane.contiguous().data_ptr<float>(), \
+            w_geo.contiguous().data_ptr<float>(), \
+            geo_ok.contiguous().data_ptr<bool>(), \
+            bilateral, sigma_color, ncc_min_corr, ncc_min_var, ncc_square, eps, \
+            out_resid.data_ptr<float>(), \
+            out_valid.data_ptr<uint8_t>())
+        if (P == 25)      LAUNCH_NCC_FWD(25);
+        else if (P == 49) LAUNCH_NCC_FWD(49);
+        else if (P == 9)  LAUNCH_NCC_FWD(9);
+        else              LAUNCH_NCC_FWD(0);
+#undef LAUNCH_NCC_FWD
     }
     return std::make_tuple(out_resid, out_valid);
 }
@@ -615,24 +629,30 @@ std::tuple<torch::Tensor, torch::Tensor> FusedBilateralNCCBackwardCUDA(
 
     if (Ns > 0) {
         const int blocks = (Ns + NCC_THREADS - 1) / NCC_THREADS;
-        fusedBilateralNCCBackwardKernel<<<blocks, NCC_THREADS>>>(
-            Ns, P, center_idx, H_r, W_r, H_n, W_n,
-            gray_ref.contiguous().data_ptr<float>(),
-            gray_nei.contiguous().data_ptr<float>(),
-            uv_ref.contiguous().data_ptr<float>(),
-            offsets.contiguous().data_ptr<float>(),
-            K_ref_inv.contiguous().data_ptr<float>(),
-            K_nei.contiguous().data_ptr<float>(),
-            R_rel.contiguous().data_ptr<float>(),
-            t_rel.contiguous().data_ptr<float>(),
-            n_cam_ref.contiguous().data_ptr<float>(),
-            d_plane.contiguous().data_ptr<float>(),
-            w_geo.contiguous().data_ptr<float>(),
-            valid_mask.contiguous().data_ptr<uint8_t>(),
-            dL_dresid.contiguous().data_ptr<float>(),
-            bilateral, sigma_color, ncc_square, eps,
-            dL_dn.data_ptr<float>(),
-            dL_dd.data_ptr<float>());
+#define LAUNCH_NCC_BWD(TP_VAL) \
+        fusedBilateralNCCBackwardKernel<TP_VAL><<<blocks, NCC_THREADS>>>( \
+            Ns, P, center_idx, H_r, W_r, H_n, W_n, \
+            gray_ref.contiguous().data_ptr<float>(), \
+            gray_nei.contiguous().data_ptr<float>(), \
+            uv_ref.contiguous().data_ptr<float>(), \
+            offsets.contiguous().data_ptr<float>(), \
+            K_ref_inv.contiguous().data_ptr<float>(), \
+            K_nei.contiguous().data_ptr<float>(), \
+            R_rel.contiguous().data_ptr<float>(), \
+            t_rel.contiguous().data_ptr<float>(), \
+            n_cam_ref.contiguous().data_ptr<float>(), \
+            d_plane.contiguous().data_ptr<float>(), \
+            w_geo.contiguous().data_ptr<float>(), \
+            valid_mask.contiguous().data_ptr<uint8_t>(), \
+            dL_dresid.contiguous().data_ptr<float>(), \
+            bilateral, sigma_color, ncc_square, eps, \
+            dL_dn.data_ptr<float>(), \
+            dL_dd.data_ptr<float>())
+        if (P == 25)      LAUNCH_NCC_BWD(25);
+        else if (P == 49) LAUNCH_NCC_BWD(49);
+        else if (P == 9)  LAUNCH_NCC_BWD(9);
+        else              LAUNCH_NCC_BWD(0);
+#undef LAUNCH_NCC_BWD
     }
     return std::make_tuple(dL_dn, dL_dd);
 }

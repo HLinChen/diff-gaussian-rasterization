@@ -68,6 +68,69 @@ __forceinline__ __device__ void getRect(const float2 p, int max_radius, uint2& r
 	};
 }
 
+// Exact conservative tile rectangle + tau_safe for SnugBox ellipse-tile culling.
+// Uses legacy getRect(p, max_radius) as the outer candidate box (avoiding A*C - B*B
+// catastrophic cancellation on high-aspect-ratio thin surfels) and relies on
+// tileHitsGaussian(Q_min <= tau_safe) to prune empty tiles bit-identically.
+__forceinline__ __device__ void computeAnisoTileRect(
+	const float2 p, const float4 con_o, const int max_radius, const dim3 grid,
+	uint2& rect_min, uint2& rect_max, float& tau_safe)
+{
+	const float op_eff = con_o.w;
+	const float tau = fmaxf(0.0f, logf(255.0f * op_eff));
+	// +1e-3f safety margin prevents FP32 rounding from ever falsely culling a boundary pixel.
+	tau_safe = tau + 1e-3f;
+	getRect(p, max_radius, rect_min, rect_max, grid);
+}
+
+// Exact closed-form test of whether the 2D Gaussian level-set Q(dx, dy) <= tau_safe
+// intersects the integer pixel box of tile (tx, ty) in [0, W-1] x [0, H-1].
+// Strictly conservative (+1e-3f margin): any tile returning false has alpha < 1/255
+// on every pixel of the tile, so skipping it is bitwise identical in forward & backward.
+__forceinline__ __device__ bool tileHitsGaussian(
+	const float2 p, const float4 con_o,
+	int tx, int ty, int W, int H, float tau_safe)
+{
+	const int x0 = tx * BLOCK_X;
+	const int y0 = ty * BLOCK_Y;
+	const int x1 = min(x0 + BLOCK_X - 1, W - 1);
+	const int y1 = min(y0 + BLOCK_Y - 1, H - 1);
+	if (x0 > x1 || y0 > y1)
+		return false;
+
+	// d = p - pix; dx in [p.x - x1, p.x - x0], dy in [p.y - y1, p.y - y0]
+	const float dx0 = p.x - (float)x1;
+	const float dx1 = p.x - (float)x0;
+	const float dy0 = p.y - (float)y1;
+	const float dy1 = p.y - (float)y0;
+
+	// Center inside tile pixel box => Q(0, 0) = 0 <= tau_safe.
+	if (dx0 <= 0.0f && 0.0f <= dx1 && dy0 <= 0.0f && 0.0f <= dy1)
+		return true;
+
+	const float A = con_o.x;
+	const float B = con_o.y;
+	const float C = con_o.z;
+	if (!(A > 0.0f && C > 0.0f))
+		return true;
+	const float invA = 1.0f / A;
+	const float invC = 1.0f / C;
+
+	auto evalQ = [A, B, C](float dx, float dy) -> float {
+		return 0.5f * (A * dx * dx + C * dy * dy) + B * dx * dy;
+	};
+
+	const float x_opt0 = fminf(fmaxf(-B * dy0 * invA, dx0), dx1);
+	const float x_opt1 = fminf(fmaxf(-B * dy1 * invA, dx0), dx1);
+	const float y_opt0 = fminf(fmaxf(-B * dx0 * invC, dy0), dy1);
+	const float y_opt1 = fminf(fmaxf(-B * dx1 * invC, dy0), dy1);
+
+	const float q_min = fminf(
+		fminf(evalQ(x_opt0, dy0), evalQ(x_opt1, dy1)),
+		fminf(evalQ(dx0, y_opt0), evalQ(dx1, y_opt1)));
+	return q_min <= tau_safe;
+}
+
 __forceinline__ __device__ float3 transformPoint4x3(const float3& p, const float* matrix)
 {
 	float3 transformed = {

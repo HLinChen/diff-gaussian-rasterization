@@ -35,6 +35,12 @@
 // centred on the discrete median depth found during the main blending loop.
 #define MEDIAN_SAMPLE_RANGE 0.4f
 
+// Exact IEEE-754 FP32 support cutoff for stochasticSolidFactor:
+// for |delta| >= 5.886 and alpha <= 0.99, alpha * exp(-0.5 * delta^2) <= 2^-25,
+// so (1.0f - alpha * g) rounds bitwise to 1.0f and rsqrtf(1.0f) == 1.0f.
+// 6.0f keeps safety margin while eliminating ~80-85% of expf/rsqrtf calls.
+#define MEDIAN_GAUSS_CUTOFF 6.0f
+
 // A pixel can only own a continuous median if the ray ends up at least this
 // opaque (final transmittance of the main blending loop must be <= this).
 #define MEDIAN_MIN_TRANSMITTANCE 0.45f

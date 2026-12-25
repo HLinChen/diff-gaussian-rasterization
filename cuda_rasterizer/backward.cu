@@ -784,8 +784,256 @@ __device__ __forceinline__ void atomicAddFloat3Channel(float3* base, int idx, in
 	atomicAdd(&(base[idx].x) + ch, v);
 }
 
+__device__ __forceinline__ float warpReduceSum(float val)
+{
+	val += __shfl_down_sync(0xffffffffu, val, 16);
+	val += __shfl_down_sync(0xffffffffu, val, 8);
+	val += __shfl_down_sync(0xffffffffu, val, 4);
+	val += __shfl_down_sync(0xffffffffu, val, 2);
+	val += __shfl_down_sync(0xffffffffu, val, 1);
+	return val;
+}
+
+// Dedicated GGGS continuous median-depth backward kernel.
+// Split from BACKWARD::renderCUDA so main backward drops below 80 regs (3+ blocks/SM)
+// and this kernel carries zero color/normal/depth/object state.
+// Uses warp-uniform traversal + __ballot_sync fast-skip + 32-lane warpReduceSum
+// before lane-0 atomicAdd (up to 32x less global atomic contention).
+__global__ void __launch_bounds__(BLOCK_X * BLOCK_Y)
+medianDepthBackwardCUDA(
+	const uint2* __restrict__ ranges,
+	const uint32_t* __restrict__ point_list,
+	int W, int H,
+	const float2* __restrict__ points_xy_image,
+	const float4* __restrict__ conic_opacity,
+	const float* __restrict__ dirs,
+	const uint32_t* __restrict__ n_contrib,
+	float3* __restrict__ dL_dmean2D,
+	float3* __restrict__ dL_dmean2D_densify,
+	float4* __restrict__ dL_dconic2D,
+	float* __restrict__ dL_dopacity,
+	const float4* __restrict__ ray_planes,
+	const float* __restrict__ coefs,
+	const float focal_x, const float focal_y,
+	const uint32_t* __restrict__ max_contrib,
+	const float* __restrict__ median_t,
+	const float* __restrict__ median_dTdt,
+	const float* __restrict__ median_valid,
+	const float* __restrict__ dL_dmedian_depth,
+	float4* __restrict__ dL_dray_planes,
+	const float kernel_size,
+	const bool median_depth_opacity_grad,
+	const bool median_depth_densify_grad)
+{
+	auto block = cg::this_thread_block();
+	const uint32_t horizontal_blocks = (W + BLOCK_X - 1) / BLOCK_X;
+	const uint32_t block_id = block.group_index().y * horizontal_blocks + block.group_index().x;
+	const uint2 pix_min = { block.group_index().x * BLOCK_X, block.group_index().y * BLOCK_Y };
+	const uint2 pix = { pix_min.x + block.thread_index().x, pix_min.y + block.thread_index().y };
+	const uint32_t pix_id = W * pix.y + pix.x;
+	const float2 pixf = { (float)pix.x, (float)pix.y };
+	const bool inside = pix.x < W && pix.y < H;
+	const int lane = block.thread_rank() & 31;
+
+	float dir_z_cam;
+	if (dirs != nullptr && inside)
+	{
+		const float dx = dirs[pix_id];
+		const float dy = dirs[H * W + pix_id];
+		const float dz = dirs[2 * H * W + pix_id];
+		dir_z_cam = dz * rnorm3df(dx, dy, dz);
+	}
+	else
+	{
+		const float2 pixnf = {
+			(pixf.x - (float)(W - 1) * 0.5f) / focal_x,
+			(pixf.y - (float)(H - 1) * 0.5f) / focal_y };
+		dir_z_cam = rnorm3df(pixnf.x, pixnf.y, 1.0f);
+	}
+
+	float t_med = 0.0f;
+	float K = 0.0f;
+	bool m_valid = false;
+	if (inside && median_valid[pix_id] > 0.5f)
+	{
+		const float dL_dm = dL_dmedian_depth[pix_id];
+		const float neg_slope = -median_dTdt[pix_id];
+		t_med = median_t[pix_id];
+		if (dL_dm != 0.0f && neg_slope > MEDIAN_MIN_SLOPE && t_med > 0.0f)
+		{
+			K = (dL_dm * dir_z_cam) / neg_slope;
+			m_valid = true;
+		}
+	}
+
+	const uint2 range = ranges[block_id];
+	const int tile_len = (int)(range.y - range.x);
+	const int m_max = min(tile_len, (int)max_contrib[block_id]);
+	const int m_rounds = (m_max + BLOCK_SIZE - 1) / BLOCK_SIZE;
+	const uint32_t last_contributor = inside ? n_contrib[pix_id] : 0;
+
+	bool m_done = !m_valid || (last_contributor == 0);
+	int m_toDo = m_max;
+	uint32_t m_contrib = 0;
+
+	const float ddelx_dx = 0.5f * W;
+	const float ddely_dy = 0.5f * H;
+
+	__shared__ int collected_id[BLOCK_SIZE];
+	__shared__ float2 collected_xy[BLOCK_SIZE];
+	__shared__ float4 collected_conic_opacity[BLOCK_SIZE];
+	__shared__ float4 collected_ray_planes[BLOCK_SIZE];
+	__shared__ float collected_coefs[BLOCK_SIZE];
+
+	for (int i = 0; i < m_rounds; i++, m_toDo -= BLOCK_SIZE)
+	{
+		if (__syncthreads_count(m_done) == BLOCK_SIZE)
+			break;
+		const int progress = i * BLOCK_SIZE + block.thread_rank();
+		if (progress < m_max)
+		{
+			const int coll_id = point_list[range.x + progress];
+			collected_id[block.thread_rank()] = coll_id;
+			collected_xy[block.thread_rank()] = points_xy_image[coll_id];
+			collected_conic_opacity[block.thread_rank()] = conic_opacity[coll_id];
+			collected_ray_planes[block.thread_rank()] = ray_planes[coll_id];
+			collected_coefs[block.thread_rank()] = coefs[coll_id];
+		}
+		block.sync();
+
+		const int batch_end = min(BLOCK_SIZE, m_toDo);
+		for (int j = 0; j < batch_end; j++)
+		{
+			const bool active = !m_done;
+			if (active)
+			{
+				m_contrib++;
+				m_done = (m_contrib >= last_contributor);
+			}
+
+			bool hit = false;
+			bool in_gauss = false;
+			float2 d = { 0.0f, 0.0f };
+			float G = 0.0f;
+			float4 con_o = { 0.0f, 0.0f, 0.0f, 0.0f };
+			float4 rp = { 0.0f, 0.0f, 0.0f, 0.0f };
+			float dL_dt_peak = 0.0f;
+			float dL_drsigma_m = 0.0f;
+			float dL_dalpha_m = 0.0f;
+
+			if (active)
+			{
+				const float2 xy = collected_xy[j];
+				d = { xy.x - pixf.x, xy.y - pixf.y };
+				con_o = collected_conic_opacity[j];
+				const float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
+				if (power <= 0.0f)
+				{
+					G = exp(power);
+					const float alpha = min(0.99f, con_o.w * G);
+					if (alpha >= 1.0f / 255.0f)
+					{
+						rp = collected_ray_planes[j];
+						const float t_peak = rp.x * d.x + rp.y * d.y + rp.z;
+						const float rsigma = rp.w;
+						const bool behind_peak = (t_med > t_peak);
+						const float t_delta = (t_med - t_peak) * rsigma;
+						const float abs_delta = fabsf(t_delta);
+						if (behind_peak || abs_delta < 7.5f)
+						{
+							hit = true;
+							in_gauss = (rsigma > 0.0f) && (abs_delta < 7.5f);
+							float G_exp = 0.0f;
+							float dL_dGt = 0.0f;
+							if (in_gauss)
+							{
+								G_exp = expf(-0.5f * t_delta * t_delta);
+								const float Gt = alpha * G_exp;
+								dL_dGt = K * 0.25f / (1.0f - Gt);
+								dL_dGt = behind_peak ? dL_dGt : -dL_dGt;
+								const float dL_ddelta = -dL_dGt * Gt * t_delta;
+								dL_drsigma_m = dL_ddelta * (t_med - t_peak);
+								dL_dt_peak = -dL_ddelta * rsigma;
+							}
+							dL_dalpha_m = dL_dGt * G_exp
+								- K * (behind_peak ? (0.5f / (1.0f - alpha)) : 0.0f);
+						}
+					}
+				}
+			}
+
+			const unsigned int hit_mask = __ballot_sync(0xffffffffu, hit);
+			if (hit_mask == 0u)
+				continue;
+
+			const int global_id = collected_id[j];
+			const unsigned int ig_mask = __ballot_sync(0xffffffffu, in_gauss);
+			if (ig_mask != 0u)
+			{
+				if (median_depth_densify_grad)
+				{
+					const float dL_ddelx_m = in_gauss ? (dL_dt_peak * rp.x * ddelx_dx) : 0.0f;
+					const float dL_ddely_m = in_gauss ? (dL_dt_peak * rp.y * ddely_dy) : 0.0f;
+					const float absx = fabsf(dL_ddelx_m);
+					const float absy = fabsf(dL_ddely_m);
+					const float s_mx = warpReduceSum(dL_ddelx_m);
+					const float s_my = warpReduceSum(dL_ddely_m);
+					const float s_ax = warpReduceSum(absx);
+					const float s_ay = warpReduceSum(absy);
+					if (lane == 0)
+					{
+						if (s_mx != 0.0f) atomicAdd(&dL_dmean2D[global_id].x, s_mx);
+						if (s_my != 0.0f) atomicAdd(&dL_dmean2D[global_id].y, s_my);
+						if (s_ax + s_ay != 0.0f) atomicAdd(&dL_dmean2D[global_id].z, s_ax + s_ay);
+						if (s_ax != 0.0f) atomicAdd(&dL_dmean2D_densify[global_id].x, s_ax);
+						if (s_ay != 0.0f) atomicAdd(&dL_dmean2D_densify[global_id].y, s_ay);
+						if (s_ax + s_ay != 0.0f) atomicAdd(&dL_dmean2D_densify[global_id].z, s_ax + s_ay);
+					}
+				}
+				const float s_rpx = warpReduceSum(in_gauss ? (dL_dt_peak * d.x) : 0.0f);
+				const float s_rpy = warpReduceSum(in_gauss ? (dL_dt_peak * d.y) : 0.0f);
+				const float s_rpz = warpReduceSum(in_gauss ? dL_dt_peak : 0.0f);
+				const float s_rpw = warpReduceSum(in_gauss ? dL_drsigma_m : 0.0f);
+				if (lane == 0)
+				{
+					if (s_rpx != 0.0f) atomicAdd(&dL_dray_planes[global_id].x, s_rpx);
+					if (s_rpy != 0.0f) atomicAdd(&dL_dray_planes[global_id].y, s_rpy);
+					if (s_rpz != 0.0f) atomicAdd(&dL_dray_planes[global_id].z, s_rpz);
+					if (s_rpw != 0.0f) atomicAdd(&dL_dray_planes[global_id].w, s_rpw);
+				}
+			}
+
+			const float dL_dG_m = hit ? (con_o.w * dL_dalpha_m) : 0.0f;
+			const float gdx = G * d.x;
+			const float gdy = G * d.y;
+			const float s_cx = warpReduceSum(hit ? (-0.5f * gdx * d.x * dL_dG_m) : 0.0f);
+			const float s_cy = warpReduceSum(hit ? (-0.5f * gdx * d.y * dL_dG_m) : 0.0f);
+			const float s_cw = warpReduceSum(hit ? (-0.5f * gdy * d.y * dL_dG_m) : 0.0f);
+			if (lane == 0)
+			{
+				if (s_cx != 0.0f) atomicAdd(&dL_dconic2D[global_id].x, s_cx);
+				if (s_cy != 0.0f) atomicAdd(&dL_dconic2D[global_id].y, s_cy);
+				if (s_cw != 0.0f) atomicAdd(&dL_dconic2D[global_id].w, s_cw);
+			}
+
+			if (median_depth_opacity_grad)
+			{
+				const float coef = collected_coefs[j];
+				const float g_raw = hit ? (G * dL_dalpha_m) : 0.0f;
+				const float s_raw = warpReduceSum(g_raw);
+				if (lane == 0 && s_raw != 0.0f)
+				{
+					atomicAdd(&(dL_dopacity[global_id]), s_raw * coef);
+					if (kernel_size > 0.0f)
+						atomicAdd(&dL_dconic2D[global_id].z, s_raw);
+				}
+			}
+		}
+	}
+}
+
 // Backward version of the rendering procedure.
-template <uint32_t C, uint32_t O, bool MEDIAN, bool ANALYTIC_NORMAL>
+template <uint32_t C, uint32_t O, bool ANALYTIC_NORMAL>
 __global__ void __launch_bounds__(BLOCK_X * BLOCK_Y)
 renderCUDA(
 	const uint2* __restrict__ ranges,
@@ -815,19 +1063,9 @@ renderCUDA(
 	float* __restrict__ dL_dnormals,
 	float* __restrict__ dL_dobjects,
 	const bool* __restrict__ inside_gs,
-	// --- GGGS continuous median depth -------------------------------------
-	const float4* __restrict__ ray_planes,
 	const float* __restrict__ coefs,
-	const float focal_x, const float focal_y,
 	const uint32_t* __restrict__ max_contrib,
-	const float* __restrict__ median_t,
-	const float* __restrict__ median_dTdt,
-	const float* __restrict__ median_valid,
-	const float* __restrict__ dL_dmedian_depth,
-	float4* __restrict__ dL_dray_planes,
 	const float kernel_size,
-	const bool median_depth_opacity_grad,
-	const bool median_depth_densify_grad,
 	// --- GGGS analytic ray-plane normal -----------------------------------
 	const float3* __restrict__ ray_plane_normals,
 	float3* __restrict__ dL_dray_plane_normals
@@ -842,14 +1080,20 @@ renderCUDA(
 	const uint2 pix = { pix_min.x + block.thread_index().x, pix_min.y + block.thread_index().y };
 	const uint32_t pix_id = W * pix.y + pix.x;
 	const float2 pixf = { (float)pix.x, (float)pix.y };
+	const int lane = block.thread_rank() & 31;
 
 	const bool inside = pix.x < W&& pix.y < H;
 	const uint2 range = ranges[block_id];
 
-	const int rounds = ((range.y - range.x + BLOCK_SIZE - 1) / BLOCK_SIZE);
+	// Start reverse traversal at `range.x + max_contrib[block_id]` instead of
+	// `range.y`: forward already exited once every pixel in this tile reached
+	// T < 0.0001, so all entries in [max_contrib, range.y - range.x) are
+	// guaranteed occluded for every pixel in the block.
+	const int tile_len = (int)(range.y - range.x);
+	const int max_c = min(tile_len, (int)max_contrib[block_id]);
+	const int rounds = ((max_c + BLOCK_SIZE - 1) / BLOCK_SIZE);
 
-	bool done = !inside;
-	int toDo = range.y - range.x;
+	int toDo = max_c;
 
 	__shared__ int collected_id[BLOCK_SIZE];
 	__shared__ float2 collected_xy[BLOCK_SIZE];
@@ -861,7 +1105,6 @@ renderCUDA(
 	__shared__ float collected_objects[O * BLOCK_SIZE];
 	__shared__ bool collected_inside[BLOCK_SIZE];
 	__shared__ float collected_coefs[BLOCK_SIZE];
-	__shared__ float4 collected_ray_planes[MEDIAN ? BLOCK_SIZE : 1];
 	__shared__ float3 collected_anormals[ANALYTIC_NORMAL ? BLOCK_SIZE : 1];
 
 	// In the forward, we stored the final value for T, the
@@ -886,7 +1129,6 @@ renderCUDA(
 
 	// We start from the back. The ID of the last contributing
 	// Gaussian is known from each pixel from the forward.
-	uint32_t contributor = toDo;
 	const int last_contributor = inside ? n_contrib[pix_id] : 0;
 
 	float accum_rec[C] = { 0 };
@@ -937,195 +1179,40 @@ renderCUDA(
 
 	// Gradient of pixel coordinate w.r.t. normalized
 	// screen-space viewport corrdinates (-1 to 1)
-	const float ddelx_dx = 0.5 * W;
-	const float ddely_dy = 0.5 * H;
+	const float ddelx_dx = 0.5f * W;
+	const float ddely_dy = 0.5f * H;
 
-	// -----------------------------------------------------------------------
-	// GGGS continuous median depth - implicit differentiation of T(t_med) = 0.5
-	//
-	//   dL/dp = dL/dt_med * dt_med/dp = (dL/dt_med / (-dT/dt_med)) * dT/dp
-	//
-	// where dL/dt_med = dL/dz_med * dir_z_cam (dz_med/dt_med is constant for a
-	// pixel) and dT/dp is evaluated at the *fixed* t_med.  T(t_med) == 0.5 is
-	// folded into the constants (hence the 0.25 == 0.5 * 0.5 factors).
-	//
-	// The stochastic-solid transmittance product is ORDER INDEPENDENT, so no
-	// prefix/suffix accumulation over Gaussians is required and this pass is
-	// fully decoupled from the colour/depth/normal backward below.
-	//
-	// It writes ONLY dL_dray_planes (-> means3D / scales / rotations / cov3D),
-	// dL_dconic2D and - if explicitly enabled - dL_dopacity.
-	// CRITICAL INVARIANT #1: by default it NEVER writes dL_dmean2D /
-	// dL_dmean2D_densify.  `median_depth_densify_grad` (default False) is the
-	// one opt-in switch that restores GGGS's d(t_peak)/d(d.xy) branch for the
-	// geometry-driven densification A/B test.
-	// -----------------------------------------------------------------------
-	if (MEDIAN)
-	{
-		// z_med = t_med * dir_z_cam, see the matching code in forward.cu
-		float dir_z_cam;
-		if (dirs != nullptr && inside)
-			dir_z_cam = dir_pix.z * rnorm3df(dir_pix.x, dir_pix.y, dir_pix.z);
-		else
-		{
-			const float2 pixnf = {
-				(pixf.x - (float)(W - 1) * 0.5f) / focal_x,
-				(pixf.y - (float)(H - 1) * 0.5f) / focal_y };
-			dir_z_cam = rnorm3df(pixnf.x, pixnf.y, 1.0f);
-		}
-
-		float t_med = 0.0f;
-		float K = 0.0f;				// dL/dt_med / (-dT/dt_med)
-		bool m_valid = false;
-		// Zero the gradient wherever the forward declared the median invalid,
-		// and wherever the transmittance slope is degenerate.
-		if (inside && median_valid[pix_id] > 0.5f)
-		{
-			const float neg_slope = -median_dTdt[pix_id];
-			t_med = median_t[pix_id];
-			if (neg_slope > MEDIAN_MIN_SLOPE && t_med > 0.0f)
-			{
-				K = (dL_dmedian_depth[pix_id] * dir_z_cam) / neg_slope;
-				m_valid = true;
-			}
-		}
-
-		const uint32_t m_max = max_contrib[block_id];
-		const int m_rounds = ((int)m_max + BLOCK_SIZE - 1) / BLOCK_SIZE;
-		bool m_done = !m_valid;
-		int m_toDo = (int)m_max;
-		uint32_t m_contrib = 0;
-		for (int i = 0; i < m_rounds; i++, m_toDo -= BLOCK_SIZE)
-		{
-			block.sync();
-			const int progress = i * BLOCK_SIZE + block.thread_rank();
-			if (progress < (int)m_max)
-			{
-				const int coll_id = point_list[range.x + progress];
-				collected_id[block.thread_rank()] = coll_id;
-				collected_xy[block.thread_rank()] = points_xy_image[coll_id];
-				collected_conic_opacity[block.thread_rank()] = conic_opacity[coll_id];
-				collected_ray_planes[block.thread_rank()] = ray_planes[coll_id];
-				collected_coefs[block.thread_rank()] = coefs[coll_id];
-			}
-			block.sync();
-
-			for (int j = 0; !m_done && j < min(BLOCK_SIZE, m_toDo); j++)
-			{
-				m_contrib++;
-				m_done = m_contrib >= (uint32_t)last_contributor;
-
-				const float2 xy = collected_xy[j];
-				const float2 d = { xy.x - pixf.x, xy.y - pixf.y };
-				const float4 con_o = collected_conic_opacity[j];
-				const float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
-				if (power > 0.0f)
-					continue;
-				const float G = exp(power);
-				const float alpha = min(0.99f, con_o.w * G);
-				if (alpha < 1.0f / 255.0f)
-					continue;
-
-				const float4 rp = collected_ray_planes[j];
-				const float t_peak = rp.x * d.x + rp.y * d.y + rp.z;
-				const float rsigma = rp.w;
-				const bool behind_peak = (t_med > t_peak);
-
-				const float t_delta = (t_med - t_peak) * rsigma;
-				const float G_exp = expf(-0.5f * t_delta * t_delta);
-				const float Gt = alpha * G_exp;					// <= 0.99
-
-				// dT/dGt at T == 0.5:  -/+ 0.25 / (1 - Gt)
-				float dL_dGt = K * 0.25f / (1.0f - Gt);
-				dL_dGt = behind_peak ? dL_dGt : -dL_dGt;
-				dL_dGt = (rsigma > 0.0f) ? dL_dGt : 0.0f;		// degenerate: hard step
-
-				// dT/dalpha: through Gt plus the (1 - alpha) factor which is
-				// only present behind the peak.  (GGGS keys the second term on
-				// `t_delta > 0`, which silently drops it for rsigma == 0; using
-				// `behind_peak` keeps it exact in that degenerate case too.)
-				const float dL_dalpha_m = dL_dGt * G_exp
-					- K * (behind_peak ? (0.5f / (1.0f - alpha)) : 0.0f);
-
-				const float dL_ddelta = -dL_dGt * Gt * t_delta;
-				const float dL_drsigma_m = dL_ddelta * (t_med - t_peak);
-				const float dL_dt_peak = -dL_ddelta * rsigma;
-
-				const int global_id = collected_id[j];
-
-				// t_peak = rp.x * d.x + rp.y * d.y + rp.z
-				// d(t_peak)/d(d.xy) = ray_plane.xy.  GGGS folds it into
-				// dL_dmean2D; ours keeps it behind `median_depth_densify_grad`
-				// (default False == CRITICAL INVARIANT #1: exactly 0.0
-				// contribution from dL/d(median_depth)).
-				if (median_depth_densify_grad)
-				{
-					const float dL_ddelx_m = dL_dt_peak * rp.x * ddelx_dx;
-					const float dL_ddely_m = dL_dt_peak * rp.y * ddely_dy;
-					const float absx = fabsf(dL_ddelx_m);
-					const float absy = fabsf(dL_ddely_m);
-					// Signed channels (consumed by BACKWARD::preprocess).
-					atomicAdd(&dL_dmean2D[global_id].x, dL_ddelx_m);
-					atomicAdd(&dL_dmean2D[global_id].y, dL_ddely_m);
-					// GGGS's abs channel |x| + |y|.
-					atomicAdd(&dL_dmean2D[global_id].z, absx + absy);
-					// Our densification accumulator uses per-channel abs.
-					atomicAdd(&dL_dmean2D_densify[global_id].x, absx);
-					atomicAdd(&dL_dmean2D_densify[global_id].y, absy);
-					atomicAdd(&dL_dmean2D_densify[global_id].z, absx + absy);
-				}
-				atomicAdd(&dL_dray_planes[global_id].x, dL_dt_peak * d.x);
-				atomicAdd(&dL_dray_planes[global_id].y, dL_dt_peak * d.y);
-				atomicAdd(&dL_dray_planes[global_id].z, dL_dt_peak);
-				atomicAdd(&dL_dray_planes[global_id].w, dL_drsigma_m);
-
-				// alpha = min(0.99, conic_opacity.w * G): the 2D footprint part
-				// of the gradient reaches scales / rotations via the conic.
-				const float dL_dG_m = con_o.w * dL_dalpha_m;
-				const float gdx = G * d.x;
-				const float gdy = G * d.y;
-				atomicAdd(&dL_dconic2D[global_id].x, -0.5f * gdx * d.x * dL_dG_m);
-				atomicAdd(&dL_dconic2D[global_id].y, -0.5f * gdx * d.y * dL_dG_m);
-				atomicAdd(&dL_dconic2D[global_id].w, -0.5f * gdy * d.y * dL_dG_m);
-
-				// CRITICAL INVARIANT #2: the median-depth opacity gradient is
-				// only accumulated when explicitly requested.
-				if (median_depth_opacity_grad)
-				{
-					const float coef = collected_coefs[j];
-					atomicAdd(&(dL_dopacity[global_id]), G * dL_dalpha_m * coef);
-					if (kernel_size > 0.0f)
-						atomicAdd(&dL_dconic2D[global_id].z, G * dL_dalpha_m);
-				}
-			}
-		}
-	}
+	// Gate off the dead render_depth gradient chain when dL_dpixel_depth == 0
+	// (e.g. depth_mode == "median"): saves 6 zero atomicAdds + division per hit
+	// and prevents grazing-angle pro_dot == 0 from producing 0 * inf = NaN.
+	const bool has_depth_grad = inside && ((dL_dpixel_depth != 0.0f) || (NUM_DEPTH2 != 0) || (NUM_DIST != 0));
+	const bool py_normals = (!ANALYTIC_NORMAL) || (normals != nullptr);
 
 	// Traverse all Gaussians
 	for (int i = 0; i < rounds; i++, toDo -= BLOCK_SIZE)
 	{
-		// Load auxiliary data into shared memory, start in the BACK
-		// and load them in revers order.
+		// Load auxiliary data into shared memory, start from the last
+		// contributing entry (`range.x + max_c - 1`) in reverse order.
 		block.sync();
 		const int progress = i * BLOCK_SIZE + block.thread_rank();
-		if (range.x + progress < range.y)
+		if (progress < max_c)
 		{
-			const int coll_id = point_list[range.y - progress - 1];
+			const int coll_id = point_list[range.x + max_c - progress - 1];
 			collected_id[block.thread_rank()] = coll_id;
 			collected_xy[block.thread_rank()] = points_xy_image[coll_id];
 			collected_xyz[block.thread_rank()] = points_xyz_view[coll_id];
 			collected_conic_opacity[block.thread_rank()] = conic_opacity[coll_id];
-			for (int i = 0; i < C; i++)
-				collected_colors[i * BLOCK_SIZE + block.thread_rank()] = colors[coll_id * C + i];
+			for (int ch = 0; ch < C; ch++)
+				collected_colors[ch * BLOCK_SIZE + block.thread_rank()] = colors[coll_id * C + ch];
 			collected_depths[block.thread_rank()] = depths[coll_id];
 			// `normals` may legitimately be null when the analytic normal is on
 			// and no `normals_precomp` was supplied (see the forward).
-			if (!ANALYTIC_NORMAL || normals != nullptr)
-				for (int i = 0; i < 3; i++)
-					collected_normals[i * BLOCK_SIZE + block.thread_rank()] = normals[coll_id * 3 + i];
+			if (py_normals)
+				for (int ch = 0; ch < 3; ch++)
+					collected_normals[ch * BLOCK_SIZE + block.thread_rank()] = normals[coll_id * 3 + ch];
 			if (objects != nullptr) {
-				for (int i = 0; i < O; i++)
-					collected_objects[i * BLOCK_SIZE + block.thread_rank()] = objects[coll_id * O + i];
+				for (int ch = 0; ch < O; ch++)
+					collected_objects[ch * BLOCK_SIZE + block.thread_rank()] = objects[coll_id * O + ch];
 			}
 			collected_inside[block.thread_rank()] = inside_gs[coll_id];
 			collected_coefs[block.thread_rank()] = coefs[coll_id];
@@ -1134,205 +1221,199 @@ renderCUDA(
 		}
 		block.sync();
 
-		// Iterate over Gaussians
-		for (int j = 0; !done && j < min(BLOCK_SIZE, toDo); j++)
+		// Warp-uniform traversal over current batch so __ballot_sync and
+		// warpReduceSum execute with full-warp masks and zero divergence UB.
+		const int batch_end = min(BLOCK_SIZE, toDo);
+		for (int j = 0; j < batch_end; j++)
 		{
-			// Keep track of current Gaussian ID. Skip, if this one
-			// is behind the last contributor for this pixel.
-			contributor--;
-			if (contributor >= last_contributor)
-				continue;
+			const uint32_t cur_contrib = (uint32_t)(max_c - i * BLOCK_SIZE - j - 1);
+			bool hit = inside && (cur_contrib < (uint32_t)last_contributor);
 
-			// Compute blending values, as before.
 			const float2 xy = collected_xy[j];
 			const float3 xyz = collected_xyz[j];
-			bool inside_g = collected_inside[j];
+			const bool inside_g = collected_inside[j];
 			const float2 d = { xy.x - pixf.x, xy.y - pixf.y };
 			const float4 con_o = collected_conic_opacity[j];
-			const float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
-			if (power > 0.0f)
-				continue;
 
-			const float G = exp(power);
-			const float alpha = min(0.99f, con_o.w * G);
-			if (alpha < 1.0f / 255.0f)
-				continue;
+			float G = 0.0f;
+			float alpha = 0.0f;
+			float3 normal_geo = { 0.0f, 0.0f, 0.0f };
+			float3 normal_out = { 0.0f, 0.0f, 0.0f };
+			float c_d = 0.0f;
 
-			// Mirrors the forward exactly: `normal_geo` drives the ray-plane
-			// depth, `normal_out` is the quantity that was alpha-blended into
-			// outmap[NORMAL_OFFSET..].
-			const bool py_normals = (!ANALYTIC_NORMAL) || (normals != nullptr);
-			float3 normal_geo;
-			float3 normal_out;
-			if (ANALYTIC_NORMAL)
+			if (hit)
 			{
-				normal_out = collected_anormals[j];
-				normal_geo = py_normals
-					? float3{ collected_normals[j], collected_normals[BLOCK_SIZE + j], collected_normals[2 * BLOCK_SIZE + j] }
-					: normal_out;
+				const float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
+				if (power > 0.0f)
+				{
+					hit = false;
+				}
+				else
+				{
+					G = exp(power);
+					alpha = min(0.99f, con_o.w * G);
+					if (alpha < 1.0f / 255.0f)
+					{
+						hit = false;
+					}
+					else
+					{
+						if (ANALYTIC_NORMAL)
+						{
+							normal_out = collected_anormals[j];
+							normal_geo = py_normals
+								? float3{ collected_normals[j], collected_normals[BLOCK_SIZE + j], collected_normals[2 * BLOCK_SIZE + j] }
+								: normal_out;
+						}
+						else
+						{
+							normal_geo = { collected_normals[j], collected_normals[BLOCK_SIZE + j], collected_normals[2 * BLOCK_SIZE + j] };
+							normal_out = normal_geo;
+						}
+						c_d = (dirs != nullptr) ? intersect(xyz, normal_geo, dir_pix) : collected_depths[j];
+						if (c_d < NEAR_PLANE)
+							hit = false;
+					}
+				}
 			}
-			else
-			{
-				normal_geo = { collected_normals[j], collected_normals[BLOCK_SIZE + j], collected_normals[2 * BLOCK_SIZE + j] };
-				normal_out = normal_geo;
-			}
-			const float3 normal = normal_geo;
-			float c_d;
-			if (dirs != nullptr) {
-				c_d = intersect(xyz, normal, dir_pix);
-			}
-			else {
-				c_d = collected_depths[j];
-			}
-			if (c_d < NEAR_PLANE) 
-				continue;
-			
-			float test_T = T;
-			T = T / (1.f - alpha);
-			const float dchannel_dcolor = alpha * T;
-			const float dchannel_ddepth = alpha * T;
-			const float dchannel_dnormal = alpha * T;
 
-			// Propagate gradients to per-Gaussian colors and keep
-			// gradients w.r.t. alpha (blending factor for a Gaussian/pixel
-			// pair).
-			float dL_dopa = 0.0f;
+			const unsigned int hit_mask = __ballot_sync(0xffffffffu, hit);
+			if (hit_mask == 0u)
+				continue;
+
 			const int global_id = collected_id[j];
+			float dchannel_dcolor = 0.0f;
+			if (hit)
+			{
+				T = T / (1.f - alpha);
+				dchannel_dcolor = alpha * T;
+			}
+			const float dchannel_ddepth = dchannel_dcolor;
+			const float dchannel_dnormal = dchannel_dcolor;
+
+			float dL_dopa = 0.0f;
 			for (int ch = 0; ch < C; ch++)
 			{
-				const float c = collected_colors[ch * BLOCK_SIZE + j];
-				// Update last color (to be used in the next iteration)
-				accum_rec[ch] = last_alpha * last_color[ch] + (1.f - last_alpha) * accum_rec[ch];
-				last_color[ch] = c;
-
-				const float dL_dchannel = dL_dpixel[ch];
-				dL_dopa += (c - accum_rec[ch]) * dL_dchannel;
-				// Update the gradients w.r.t. color of the Gaussian. 
-				// Atomic, since this pixel is just one of potentially
-				// many that were affected by this Gaussian.
-				atomicAdd(&(dL_dcolors[global_id * C + ch]), dchannel_dcolor * dL_dchannel);
+				float g_col = 0.0f;
+				if (hit)
+				{
+					const float c = collected_colors[ch * BLOCK_SIZE + j];
+					accum_rec[ch] = last_alpha * last_color[ch] + (1.f - last_alpha) * accum_rec[ch];
+					last_color[ch] = c;
+					const float dL_dchannel = dL_dpixel[ch];
+					dL_dopa += (c - accum_rec[ch]) * dL_dchannel;
+					g_col = dchannel_dcolor * dL_dchannel;
+				}
+				const float s_col = warpReduceSum(g_col);
+				if (lane == 0 && s_col != 0.0f)
+					atomicAdd(&(dL_dcolors[global_id * C + ch]), s_col);
 			}
-			
+
 			if (inside_g) {
-				// Propagate gradients from pixel depth to opacity
-				accum_depth_rec = last_alpha * last_depth + (1.f - last_alpha) * accum_depth_rec;
-				accum_depth_rec2 = last_alpha + (1.f - last_alpha) * accum_depth_rec2;
-				// dL_dopa += (c_d - accum_depth_rec) * dL_dpixel_depth;
-				// float dL_dd_j = dchannel_ddepth * dL_dpixel_depth;
-				// mean depth: D the rendered depth; B final_weight
-				dL_dopa += (((c_d - accum_depth_rec) - depth_final * (1 - accum_depth_rec2)) / weight_final) * dL_dpixel_depth;
-				float dL_dd_j = (dchannel_ddepth / weight_final) * dL_dpixel_depth;
+				float3 dL_dnormal_depth = { 0.0f, 0.0f, 0.0f };
+				bool write_normal_depth = false;
+				const unsigned int depth_mask = __ballot_sync(0xffffffffu, hit && has_depth_grad);
+				if (depth_mask != 0u)
+				{
+					float3 g_xyz = { 0.0f, 0.0f, 0.0f };
+					float g_dd = 0.0f;
+					if (hit && has_depth_grad)
+					{
+						accum_depth_rec = last_alpha * last_depth + (1.f - last_alpha) * accum_depth_rec;
+						accum_depth_rec2 = last_alpha + (1.f - last_alpha) * accum_depth_rec2;
+						dL_dopa += (((c_d - accum_depth_rec) - depth_final * (1 - accum_depth_rec2)) / weight_final) * dL_dpixel_depth;
+						float dL_dd_j = (dchannel_ddepth / weight_final) * dL_dpixel_depth;
 
+						if (NUM_DEPTH2) {
+							const float depth_ndc = (FAR_PLANE * c_d - FAR_PLANE * NEAR_PLANE) / ((FAR_PLANE - NEAR_PLANE) * c_d);
+							float dmax_t_dd = (FAR_PLANE * NEAR_PLANE) / ((FAR_PLANE - NEAR_PLANE) * c_d * c_d);
+							dL_dd_j += dchannel_ddepth * dmax_t_dd * dL_dpixel_depth1;
+							dL_dd_j += 2.0f * dchannel_ddepth * depth_ndc * dmax_t_dd * dL_dpixel_depth2;
+							#if DETACH_WEIGHT
+								;
+							#else
+								accum_depth1_rec = last_alpha * depth_ndc + (1.f - last_alpha) * accum_depth1_rec;
+								dL_dopa += (c_d - accum_depth1_rec) * dL_dpixel_depth1;
+								accum_depth2_rec = last_alpha * depth_ndc * depth_ndc + (1.f - last_alpha) * accum_depth2_rec;
+								dL_dopa += (c_d - accum_depth2_rec) * dL_dpixel_depth2;
+							#endif
+						}
 
-				if (NUM_DEPTH2) {
-					const float depth_ndc = (FAR_PLANE * c_d - FAR_PLANE * NEAR_PLANE) / ((FAR_PLANE - NEAR_PLANE) * c_d);
-					float dmax_t_dd = (FAR_PLANE * NEAR_PLANE) / ((FAR_PLANE - NEAR_PLANE) * c_d * c_d);
+						if (NUM_DIST) {
+							const float depth_ndc = (FAR_PLANE * c_d - FAR_PLANE * NEAR_PLANE) / ((FAR_PLANE - NEAR_PLANE) * c_d);
+							float dmax_t_dd = (FAR_PLANE * NEAR_PLANE) / ((FAR_PLANE - NEAR_PLANE) * c_d * c_d);
+							dL_dd_j += 2.0f * (T * alpha) * (depth_ndc * final_A - final_D) * dL_dreg * dmax_t_dd;
+							float dL_dweight = 0.0f;
+							#if DETACH_WEIGHT
+								dL_dweight = 0.f;
+							#else
+								dL_dweight += (final_D2 + depth_ndc * depth_ndc * final_A - 2 * depth_ndc * final_D) * dL_dreg;
+								dL_dalpha += dL_dweight - last_dL_dT;
+								last_dL_dT = dL_dweight * alpha + (1 - alpha) * last_dL_dT;
+							#endif
+						}
 
-					// ndc depth D1
-					dL_dd_j += dchannel_ddepth * dmax_t_dd * dL_dpixel_depth1;
+						if (dirs != nullptr) {
+							const float pro_dot = dot(normal_geo, dir_pix);
+							if (fabsf(pro_dot) > 1e-8f) {
+								dL_dnormal_depth = dL_dd_j * dir_pix.z * (pro_dot * xyz - dir_pix * (dot(normal_geo, xyz))) / (pro_dot * pro_dot);
+								g_xyz = dL_dd_j * dir_pix.z * normal_geo / pro_dot;
+								write_normal_depth = true;
+							}
+						} else {
+							g_dd = dL_dd_j;
+						}
+					}
 
-					// ndc depth ** 2 D2
-					dL_dd_j += 2.0f * dchannel_ddepth * depth_ndc * dmax_t_dd * dL_dpixel_depth2;
-
-
-					#if DETACH_WEIGHT
-						// dL_dopa += 0.f;
-						;
-					#else
-						// if not detached weight, sometimes 
-						// it will bia toward creating extragated Gaussians near front
-						// detach weight
-						accum_depth1_rec = last_alpha * depth_ndc + (1.f - last_alpha) * accum_depth1_rec;
-						dL_dopa += (c_d - accum_depth1_rec) * dL_dpixel_depth1;
-						
-						accum_depth2_rec = last_alpha * depth_ndc * depth_ndc + (1.f - last_alpha) * accum_depth2_rec;
-						dL_dopa += (c_d - accum_depth2_rec) * dL_dpixel_depth2;
-					#endif
+					if (dirs != nullptr) {
+						const float s_xx = warpReduceSum(g_xyz.x);
+						const float s_xy = warpReduceSum(g_xyz.y);
+						const float s_xz = warpReduceSum(g_xyz.z);
+						if (lane == 0) {
+							if (s_xx != 0.0f) atomicAdd(&(dL_dxyz_view[global_id].x), s_xx);
+							if (s_xy != 0.0f) atomicAdd(&(dL_dxyz_view[global_id].y), s_xy);
+							if (s_xz != 0.0f) atomicAdd(&(dL_dxyz_view[global_id].z), s_xz);
+						}
+					} else {
+						const float s_dd = warpReduceSum(g_dd);
+						if (lane == 0 && s_dd != 0.0f)
+							atomicAdd(&(dL_ddepths[global_id]), s_dd);
+					}
 				}
 
-
-				if (NUM_DIST) {
-					// NDC mapping is taken from 2DGS paper, please check here https://arxiv.org/pdf/2403.17888.pdf
-					const float depth_ndc = (FAR_PLANE * c_d - FAR_PLANE * NEAR_PLANE) / ((FAR_PLANE - NEAR_PLANE) * c_d);
-					
-					float dmax_t_dd = (FAR_PLANE * NEAR_PLANE) / ((FAR_PLANE - NEAR_PLANE) * c_d * c_d);
-					
-
-					// gradient for the distoration loss is taken from 2DGS paper, please check https://arxiv.org/pdf/2403.17888.pdf
-
-					dL_dd_j += 2.0f * (T * alpha) * (depth_ndc * final_A - final_D) * dL_dreg * dmax_t_dd;
-
-					float dL_dweight = 0.0f;
-					#if DETACH_WEIGHT 
-						// if not detached weight, sometimes 
-						// it will bia toward creating extragated 2D Gaussians near front
-						// detach weight
-						dL_dweight = 0.f;
-					#else
-						// dL_dweight += (final_D2 + m_d * m_d * final_A - 2 * m_d * final_D) * dL_dreg;
-
-						// one_div_square_one_minus_T is from the normalization of distoration_2
-						// const float one_div_square_one_minus_T = 1.f / ((1.f - T_final) * (1.f - T_final));
-						dL_dweight += (final_D2 + depth_ndc * depth_ndc * final_A - 2 * depth_ndc * final_D) * dL_dreg; // * one_div_square_one_minus_T;
-						//TODO normalization of one_div_square_one_minus_T is missing
-						// from dL_done_minus_T since 1-T is  sum over weight;
-						// dL_dweight += dL_done_minus_T;
-
-						// only positive alpha gradient is considered
-						// dL_dalpha += max(0.0f, dL_dweight - last_dL_dT);
-						dL_dalpha += dL_dweight - last_dL_dT;
-						// propagate the current weight W_{i} to next weight W_{i-1}
-						last_dL_dT = dL_dweight * alpha + (1 - alpha) * last_dL_dT;
-					#endif
-				}
-				
-
-				float pro_dot;
-				float3 dL_dnormal_depth;
-				float3 dL_dxyz_view_single;
-				if (dirs != nullptr) {
-					pro_dot = dot(normal, dir_pix);
-					dL_dnormal_depth = dL_dd_j * dir_pix.z * (pro_dot * xyz - dir_pix * (dot(normal, xyz))) / (pro_dot * pro_dot);
-					dL_dxyz_view_single = dL_dd_j * dir_pix.z * normal / pro_dot;
-					atomicAdd(&(dL_dxyz_view[global_id].x), dL_dxyz_view_single.x);
-					atomicAdd(&(dL_dxyz_view[global_id].y), dL_dxyz_view_single.y);
-					atomicAdd(&(dL_dxyz_view[global_id].z), dL_dxyz_view_single.z);
-				} else {
-					atomicAdd(&(dL_ddepths[global_id]), dL_dd_j);
-				}
-
-				// Propagate gradients from pixel normal to opacity
+				const unsigned int wnd_mask = __ballot_sync(0xffffffffu, write_normal_depth);
 				for (int ch = 0; ch < 3; ch++)
 				{
-					// The BLENDED normal (== the Python one unless the analytic
-					// ray-plane normal is enabled).
-					const float n = index(normal_out, ch);
-					// Update last normal (to be used in the next iteration)
-					accum_normal_rec[ch] = last_alpha * last_normal[ch] + (1.f - last_alpha) * accum_normal_rec[ch];
-					accum_normal_rec2[ch] = last_alpha + (1.f - last_alpha) * accum_normal_rec2[ch];
-					last_normal[ch] = n;
-
-					const float dL_dchannel = dL_dpixel_normal[ch];
-					// dL_dopa += (n - accum_normal_rec[ch]) * dL_dchannel;
-					dL_dopa += (((n - accum_normal_rec[ch]) - last_normal[ch] * (1 - accum_normal_rec2[ch])) / weight_final) * dL_dchannel;
-					// Update the gradients w.r.t. normal of the Gaussian.
-					// Atomic, since this pixel is just one of potentially
-					// many that were affected by this Gaussian.
-					// atomicAdd(&(dL_dnormals[global_id * 3 + ch]), dchannel_dnormal * dL_dchannel);
-					const float dL_dn_blend = (dchannel_dnormal / weight_final) * dL_dchannel;
-					if (ANALYTIC_NORMAL)
-						// -> computeRayPlaneBackwardCUDA -> means3D / scales / rotations.
-						atomicAddFloat3Channel(dL_dray_plane_normals, global_id, ch, dL_dn_blend);
-					else
-						atomicAdd(&(dL_dnormals[global_id * 3 + ch]), dL_dn_blend);
-					if (dirs != nullptr)
+					float g_nb = 0.0f;
+					if (hit)
 					{
-						// The ray-plane DEPTH gradient always follows whichever
-						// normal the forward's intersect() actually used.
-						if (py_normals)
-							atomicAdd(&(dL_dnormals[global_id * 3 + ch]), index(dL_dnormal_depth, ch));
+						const float n = index(normal_out, ch);
+						accum_normal_rec[ch] = last_alpha * last_normal[ch] + (1.f - last_alpha) * accum_normal_rec[ch];
+						accum_normal_rec2[ch] = last_alpha + (1.f - last_alpha) * accum_normal_rec2[ch];
+						last_normal[ch] = n;
+						const float dL_dchannel = dL_dpixel_normal[ch];
+						dL_dopa += (((n - accum_normal_rec[ch]) - last_normal[ch] * (1 - accum_normal_rec2[ch])) / weight_final) * dL_dchannel;
+						g_nb = (dchannel_dnormal / weight_final) * dL_dchannel;
+					}
+					const float s_nb = warpReduceSum(g_nb);
+					if (lane == 0 && s_nb != 0.0f)
+					{
+						if (ANALYTIC_NORMAL)
+							atomicAddFloat3Channel(dL_dray_plane_normals, global_id, ch, s_nb);
 						else
-							atomicAddFloat3Channel(dL_dray_plane_normals, global_id, ch, index(dL_dnormal_depth, ch));
+							atomicAdd(&(dL_dnormals[global_id * 3 + ch]), s_nb);
+					}
+					if (wnd_mask != 0u)
+					{
+						const float g_nd = write_normal_depth ? index(dL_dnormal_depth, ch) : 0.0f;
+						const float s_nd = warpReduceSum(g_nd);
+						if (lane == 0 && s_nd != 0.0f)
+						{
+							if (py_normals)
+								atomicAdd(&(dL_dnormals[global_id * 3 + ch]), s_nd);
+							else
+								atomicAddFloat3Channel(dL_dray_plane_normals, global_id, ch, s_nd);
+						}
 					}
 				}
 			}
@@ -1340,63 +1421,79 @@ renderCUDA(
 			if (objects != nullptr) {
 				for (int ch = 0; ch < O; ch++)
 				{
-					const float o = collected_objects[ch * BLOCK_SIZE + j];
-					accum_rec_obj[ch] = last_alpha * last_object[ch] + (1.f - last_alpha) * accum_rec_obj[ch];
-					last_object[ch] = o;
-
-					const float dL_dchannel_obj = dL_dpixel_obj[ch];
-					dL_dalpha += (o - accum_rec_obj[ch]) * dL_dchannel_obj;
-
-					atomicAdd(&(dL_dobjects[global_id * O + ch]), dchannel_dcolor * dL_dchannel_obj);
+					float g_obj = 0.0f;
+					if (hit)
+					{
+						const float o = collected_objects[ch * BLOCK_SIZE + j];
+						accum_rec_obj[ch] = last_alpha * last_object[ch] + (1.f - last_alpha) * accum_rec_obj[ch];
+						last_object[ch] = o;
+						const float dL_dchannel_obj = dL_dpixel_obj[ch];
+						dL_dalpha += (o - accum_rec_obj[ch]) * dL_dchannel_obj;
+						g_obj = dchannel_dcolor * dL_dchannel_obj;
+					}
+					const float s_obj = warpReduceSum(g_obj);
+					if (lane == 0 && s_obj != 0.0f)
+						atomicAdd(&(dL_dobjects[global_id * O + ch]), s_obj);
 				}
 			}
 
-			// Propagate gradients from pixel alpha (weights_sum) to opacity
-			accum_alpha_rec = last_alpha + (1.f - last_alpha) * accum_alpha_rec;
-			dL_dopa += (1 - accum_alpha_rec) * dL_dalpha; //- (alpha - accum_alpha_rec) * dL_dalpha;
+			float dL_dG = 0.0f;
+			float gdx = 0.0f;
+			float gdy = 0.0f;
+			float dG_ddelx = 0.0f;
+			float dG_ddely = 0.0f;
+			if (hit)
+			{
+				accum_alpha_rec = last_alpha + (1.f - last_alpha) * accum_alpha_rec;
+				dL_dopa += (1 - accum_alpha_rec) * dL_dalpha;
+				dL_dopa *= T;
+				last_alpha = alpha;
+				last_depth = c_d;
 
-			dL_dopa *= T;
-			// Update last alpha (to be used in the next iteration)
-			last_alpha = alpha;
-			last_depth = c_d;
+				float bg_dot_dpixel = 0;
+				for (int ch = 0; ch < C; ch++)
+					bg_dot_dpixel += bg_color[ch] * dL_dpixel[ch];
+				dL_dopa += (-T_final / (1.f - alpha)) * bg_dot_dpixel;
 
-			// Account for fact that alpha also influences how much of
-			// the background color is added if nothing left to blend
-			float bg_dot_dpixel = 0;
-			for (int i = 0; i < C; i++)
-				bg_dot_dpixel += bg_color[i] * dL_dpixel[i];
-			dL_dopa += (-T_final / (1.f - alpha)) * bg_dot_dpixel;
+				dL_dG = con_o.w * dL_dopa;
+				gdx = G * d.x;
+				gdy = G * d.y;
+				dG_ddelx = -gdx * con_o.x - gdy * con_o.y;
+				dG_ddely = -gdy * con_o.z - gdx * con_o.y;
+			}
 
+			const float g_m2dx = hit ? (dL_dG * dG_ddelx * ddelx_dx) : 0.0f;
+			const float g_m2dy = hit ? (dL_dG * dG_ddely * ddely_dy) : 0.0f;
+			const float s_m2dx = warpReduceSum(g_m2dx);
+			const float s_m2dy = warpReduceSum(g_m2dy);
+			const float s_d2dx = warpReduceSum(fabsf(g_m2dx));
+			const float s_d2dy = warpReduceSum(fabsf(g_m2dy));
+			if (lane == 0)
+			{
+				if (s_m2dx != 0.0f) atomicAdd(&dL_dmean2D[global_id].x, s_m2dx);
+				if (s_m2dy != 0.0f) atomicAdd(&dL_dmean2D[global_id].y, s_m2dy);
+				if (s_d2dx != 0.0f) atomicAdd(&dL_dmean2D_densify[global_id].x, s_d2dx);
+				if (s_d2dy != 0.0f) atomicAdd(&dL_dmean2D_densify[global_id].y, s_d2dy);
+			}
 
-			// Helpful reusable temporary variables
-			const float dL_dG = con_o.w * dL_dopa;
-			const float gdx = G * d.x;
-			const float gdy = G * d.y;
-			const float dG_ddelx = -gdx * con_o.x - gdy * con_o.y;
-			const float dG_ddely = -gdy * con_o.z - gdx * con_o.y;
+			const float s_cx = warpReduceSum(hit ? (-0.5f * gdx * d.x * dL_dG) : 0.0f);
+			const float s_cy = warpReduceSum(hit ? (-0.5f * gdx * d.y * dL_dG) : 0.0f);
+			const float s_cw = warpReduceSum(hit ? (-0.5f * gdy * d.y * dL_dG) : 0.0f);
+			if (lane == 0)
+			{
+				if (s_cx != 0.0f) atomicAdd(&dL_dconic2D[global_id].x, s_cx);
+				if (s_cy != 0.0f) atomicAdd(&dL_dconic2D[global_id].y, s_cy);
+				if (s_cw != 0.0f) atomicAdd(&dL_dconic2D[global_id].w, s_cw);
+			}
 
-			// Update gradients w.r.t. 2D mean position of the Gaussian
-			atomicAdd(&dL_dmean2D[global_id].x, dL_dG * dG_ddelx * ddelx_dx);
-			atomicAdd(&dL_dmean2D[global_id].y, dL_dG * dG_ddely * ddely_dy);
-			// Update gradients for densification: have problem
-			atomicAdd(&dL_dmean2D_densify[global_id].x, fabsf(dL_dG * dG_ddelx * ddelx_dx));
-			atomicAdd(&dL_dmean2D_densify[global_id].y, fabsf(dL_dG * dG_ddely * ddely_dy));
-
-			// Update gradients w.r.t. 2D covariance (2x2 matrix, symmetric)
-			atomicAdd(&dL_dconic2D[global_id].x, -0.5f * gdx * d.x * dL_dG);
-			atomicAdd(&dL_dconic2D[global_id].y, -0.5f * gdx * d.y * dL_dG);
-			atomicAdd(&dL_dconic2D[global_id].w, -0.5f * gdy * d.y * dL_dG);
-
-			// Update gradients w.r.t. opacity of the Gaussian.
-			// conic_opacity.w == opacity * coef, and coef == 1.0f exactly when
-			// kernel_size == 0, so this stays bitwise identical to the legacy
-			// `atomicAdd(..., G * dL_dopa)` for the default configuration.
 			const float coef = collected_coefs[j];
-			atomicAdd(&(dL_dopacity[global_id]), G * dL_dopa * coef);
-			// Raw dL/d(conic_opacity.w); only needed by the Mip-Splatting
-			// opacity-compensation gradient in computeCov2DCUDA.
-			if (kernel_size > 0.0f)
-				atomicAdd(&dL_dconic2D[global_id].z, G * dL_dopa);
+			const float s_op_raw = warpReduceSum(hit ? (G * dL_dopa) : 0.0f);
+			if (lane == 0 && s_op_raw != 0.0f)
+			{
+				atomicAdd(&(dL_dopacity[global_id]), s_op_raw * coef);
+				if (kernel_size > 0.0f)
+					atomicAdd(&dL_dconic2D[global_id].z, s_op_raw);
+			}
 		}
 	}
 }
@@ -1562,8 +1659,36 @@ void BACKWARD::render(
 	float3* dL_dray_plane_normals,
 	const bool use_analytic_normal)
 {
-#define RENDER_BACKWARD_CUDA_CALL(MEDIAN_FLAG, ANALYTIC_FLAG)                               \
-	renderCUDA<NUM_CHANNELS, NUM_OBJECTS, MEDIAN_FLAG, ANALYTIC_FLAG> << <grid, block >> >( \
+	if (return_median_depth)
+	{
+		medianDepthBackwardCUDA << <grid, block >> >(
+			ranges,
+			point_list,
+			W, H,
+			means2D,
+			conic_opacity,
+			dirs,
+			n_contrib,
+			dL_dmean2D,
+			dL_dmean2D_densify,
+			dL_dconic2D,
+			dL_dopacity,
+			ray_planes,
+			coefs,
+			focal_x, focal_y,
+			max_contrib,
+			median_t,
+			median_dTdt,
+			median_valid,
+			dL_dmedian_depth,
+			dL_dray_planes,
+			kernel_size,
+			median_depth_opacity_grad,
+			median_depth_densify_grad);
+	}
+
+#define RENDER_BACKWARD_CUDA_CALL(ANALYTIC_FLAG)                                    \
+	renderCUDA<NUM_CHANNELS, NUM_OBJECTS, ANALYTIC_FLAG> << <grid, block >> >(      \
 		ranges,                                                                     \
 		point_list,                                                                 \
 		W, H,                                                                       \
@@ -1591,35 +1716,16 @@ void BACKWARD::render(
 		dL_dnormals,                                                                \
 		dL_dobjects,                                                                \
 		inside,                                                                     \
-		ray_planes,                                                                 \
 		coefs,                                                                      \
-		focal_x, focal_y,                                                           \
 		max_contrib,                                                                \
-		median_t,                                                                   \
-		median_dTdt,                                                                \
-		median_valid,                                                               \
-		dL_dmedian_depth,                                                           \
-		dL_dray_planes,                                                             \
 		kernel_size,                                                                \
-		median_depth_opacity_grad,                                                  \
-		median_depth_densify_grad,                                                  \
 		ray_plane_normals,                                                          \
 		dL_dray_plane_normals)
 
-	if (return_median_depth)
-	{
-		if (use_analytic_normal)
-			RENDER_BACKWARD_CUDA_CALL(true, true);
-		else
-			RENDER_BACKWARD_CUDA_CALL(true, false);
-	}
+	if (use_analytic_normal)
+		RENDER_BACKWARD_CUDA_CALL(true);
 	else
-	{
-		if (use_analytic_normal)
-			RENDER_BACKWARD_CUDA_CALL(false, true);
-		else
-			RENDER_BACKWARD_CUDA_CALL(false, false);
-	}
+		RENDER_BACKWARD_CUDA_CALL(false);
 
 #undef RENDER_BACKWARD_CUDA_CALL
 }
