@@ -14,6 +14,7 @@
 #include "config.h"
 #include "cov_utils.h"
 #include "ray_plane.h"
+#include <cstdlib>
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
 
@@ -596,6 +597,31 @@ renderCUDA(
 // Uses 3 sweeps x 16 sub-intervals (16^3 = 4096 bins, final width 1.95e-4 -> O(dt^2)~1e-8
 // linear-interp accuracy) + exact final-bracket secant slope dT/dt = (T_hi - T_lo) / (depth_max - depth_min),
 // cutting 6 global tile walks down to 3 with zero overflow fallback and full occupancy.
+static int getFastExpFlagFwd()
+{
+	static int flag = -1;
+	if (flag < 0)
+	{
+		const char* e = std::getenv("VCR_FAST_EXP");
+		flag = (e && e[0] == '1') ? 1 : 0;
+	}
+	return flag;
+}
+
+static int getMedianSplitIters()
+{
+	static int iters = -1;
+	if (iters < 0)
+	{
+		const char* e = std::getenv("VCR_MEDIAN_ITERS");
+		iters = (e && e[0] >= '1' && e[0] <= '9') ? std::atoi(e) : MEDIAN_SPLIT_ITERATIONS;
+		if (iters < 1) iters = 1;
+		if (iters > MEDIAN_SPLIT_ITERATIONS) iters = MEDIAN_SPLIT_ITERATIONS;
+	}
+	return iters;
+}
+
+template <bool FAST_EXP>
 __global__ void __launch_bounds__(BLOCK_X * BLOCK_Y)
 medianDepthCUDA(
 	const uint2* __restrict__ ranges,
@@ -613,7 +639,8 @@ medianDepthCUDA(
 	float* __restrict__ out_median_valid,
 	float* __restrict__ median_t_buf,
 	float* __restrict__ median_dTdt_buf,
-	const uint32_t* __restrict__ sorted_tile_ids)
+	const uint32_t* __restrict__ sorted_tile_ids,
+	const int median_split_iters)
 {
 	auto block = cg::this_thread_block();
 	const uint32_t horizontal_blocks = (W + BLOCK_X - 1) / BLOCK_X;
@@ -683,7 +710,7 @@ medianDepthCUDA(
 		float T_hi = 1.0f;
 		float T_p[MEDIAN_SPLIT + 1];
 
-		for (int it = 0; it < MEDIAN_SPLIT_ITERATIONS; it++)
+		for (int it = 0; it < median_split_iters; it++)
 		{
 			#pragma unroll
 			for (int s = 0; s <= MEDIAN_SPLIT; s++)
@@ -720,7 +747,8 @@ medianDepthCUDA(
 					const float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
 					if (power > 0.0f || power < -5.542f)
 						continue;
-					const float alpha = min(0.99f, con_o.w * exp(power));
+					const float exp_p = FAST_EXP ? __expf(power) : exp(power);
+					const float alpha = min(0.99f, con_o.w * exp_p);
 					if (alpha < 1.0f / 255.0f)
 						continue;
 
@@ -774,7 +802,7 @@ medianDepthCUDA(
 									T_p[s] *= oma;
 									continue;
 								}
-								const float g = expf(-0.5f * delta * delta);
+								const float g = FAST_EXP ? __expf(-0.5f * delta * delta) : expf(-0.5f * delta * delta);
 								const float one_minus_gaussian = 1.0f - alpha * g;
 								T_p[s] *= (ts > t_peak ? oma : one_minus_gaussian) * rsqrtf(one_minus_gaussian);
 							}
@@ -840,7 +868,8 @@ medianDepthCUDA(
 					const float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
 					if (power > 0.0f || power < -5.542f)
 						continue;
-					const float alpha = min(0.99f, con_o.w * exp(power));
+					const float exp_p = FAST_EXP ? __expf(power) : exp(power);
+					const float alpha = min(0.99f, con_o.w * exp_p);
 					if (alpha < 1.0f / 255.0f)
 						continue;
 
@@ -853,7 +882,7 @@ medianDepthCUDA(
 					const float abs_delta = fabsf(t_delta);
 					if (abs_delta >= MEDIAN_SLOPE_CUTOFF)
 						continue;
-					const float Gt = alpha * expf(-0.5f * t_delta * t_delta);
+					const float Gt = alpha * (FAST_EXP ? __expf(-0.5f * t_delta * t_delta) : expf(-0.5f * t_delta * t_delta));
 					dTdt += -0.25f * Gt / (1.0f - Gt) * abs_delta * rsigma;
 				}
 			}
@@ -1331,23 +1360,49 @@ void FORWARD::render(
 
 	if (return_median_depth)
 	{
-		medianDepthCUDA << <launch_grid, block >> > (
-			ranges,
-			point_list,
-			W, H,
-			means2D,
-			dirs,
-			conic_opacity,
-			ray_planes,
-			focal_x, focal_y,
-			final_T,
-			n_contrib,
-			max_contrib,
-			out_median_depth,
-			out_median_valid,
-			median_t,
-			median_dTdt,
-			sorted_tile_ids);
+		const int median_iters = getMedianSplitIters();
+		if (getFastExpFlagFwd())
+		{
+			medianDepthCUDA<true> << <launch_grid, block >> > (
+				ranges,
+				point_list,
+				W, H,
+				means2D,
+				dirs,
+				conic_opacity,
+				ray_planes,
+				focal_x, focal_y,
+				final_T,
+				n_contrib,
+				max_contrib,
+				out_median_depth,
+				out_median_valid,
+				median_t,
+				median_dTdt,
+				sorted_tile_ids,
+				median_iters);
+		}
+		else
+		{
+			medianDepthCUDA<false> << <launch_grid, block >> > (
+				ranges,
+				point_list,
+				W, H,
+				means2D,
+				dirs,
+				conic_opacity,
+				ray_planes,
+				focal_x, focal_y,
+				final_T,
+				n_contrib,
+				max_contrib,
+				out_median_depth,
+				out_median_valid,
+				median_t,
+				median_dTdt,
+				sorted_tile_ids,
+				median_iters);
+		}
 	}
 }
 

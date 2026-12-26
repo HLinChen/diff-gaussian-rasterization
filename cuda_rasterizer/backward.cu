@@ -13,6 +13,7 @@
 #include "auxiliary.h"
 #include "config.h"
 #include "ray_plane.h"
+#include <cstdlib>
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
 namespace cg = cooperative_groups;
@@ -807,6 +808,18 @@ __device__ __forceinline__ void warpReduceAtomicAddFloat3(
 // and this kernel carries zero color/normal/depth/object state.
 // Uses warp-uniform traversal + __ballot_sync fast-skip + 32-lane warpReduceSum
 // before lane-0 atomicAdd (up to 32x less global atomic contention).
+static int getFastExpFlagBwd()
+{
+	static int flag = -1;
+	if (flag < 0)
+	{
+		const char* e = std::getenv("VCR_FAST_EXP");
+		flag = (e && e[0] == '1') ? 1 : 0;
+	}
+	return flag;
+}
+
+template <bool FAST_EXP>
 __global__ void __launch_bounds__(BLOCK_X * BLOCK_Y)
 medianDepthBackwardCUDA(
 	const uint2* __restrict__ ranges,
@@ -944,7 +957,7 @@ medianDepthBackwardCUDA(
 				const float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
 				if (power <= 0.0f && power >= -5.542f)
 				{
-					G = exp(power);
+					G = FAST_EXP ? __expf(power) : exp(power);
 					const float alpha = min(0.99f, con_o.w * G);
 					if (alpha >= 1.0f / 255.0f)
 					{
@@ -962,7 +975,7 @@ medianDepthBackwardCUDA(
 							float dL_dGt = 0.0f;
 							if (in_gauss)
 							{
-								G_exp = expf(-0.5f * t_delta * t_delta);
+								G_exp = FAST_EXP ? __expf(-0.5f * t_delta * t_delta) : expf(-0.5f * t_delta * t_delta);
 								const float Gt = alpha * G_exp;
 								dL_dGt = K * 0.25f / (1.0f - Gt);
 								dL_dGt = behind_peak ? dL_dGt : -dL_dGt;
@@ -1691,31 +1704,62 @@ void BACKWARD::render(
 		}
 		cudaEventRecord(ev_bwd_start, 0);
 		cudaStreamWaitEvent(s_med_bwd, ev_bwd_start, 0);
-		medianDepthBackwardCUDA << <launch_grid, block, 0, s_med_bwd >> >(
-			ranges,
-			point_list,
-			W, H,
-			means2D,
-			conic_opacity,
-			dirs,
-			n_contrib,
-			dL_dmean2D,
-			dL_dmean2D_densify,
-			dL_dconic2D,
-			dL_dopacity,
-			ray_planes,
-			coefs,
-			focal_x, focal_y,
-			max_contrib,
-			median_t,
-			median_dTdt,
-			median_valid,
-			dL_dmedian_depth,
-			dL_dray_planes,
-			kernel_size,
-			median_depth_opacity_grad,
-			median_depth_densify_grad,
-			sorted_tile_ids);
+		if (getFastExpFlagBwd())
+		{
+			medianDepthBackwardCUDA<true> << <launch_grid, block, 0, s_med_bwd >> >(
+				ranges,
+				point_list,
+				W, H,
+				means2D,
+				conic_opacity,
+				dirs,
+				n_contrib,
+				dL_dmean2D,
+				dL_dmean2D_densify,
+				dL_dconic2D,
+				dL_dopacity,
+				ray_planes,
+				coefs,
+				focal_x, focal_y,
+				max_contrib,
+				median_t,
+				median_dTdt,
+				median_valid,
+				dL_dmedian_depth,
+				dL_dray_planes,
+				kernel_size,
+				median_depth_opacity_grad,
+				median_depth_densify_grad,
+				sorted_tile_ids);
+		}
+		else
+		{
+			medianDepthBackwardCUDA<false> << <launch_grid, block, 0, s_med_bwd >> >(
+				ranges,
+				point_list,
+				W, H,
+				means2D,
+				conic_opacity,
+				dirs,
+				n_contrib,
+				dL_dmean2D,
+				dL_dmean2D_densify,
+				dL_dconic2D,
+				dL_dopacity,
+				ray_planes,
+				coefs,
+				focal_x, focal_y,
+				max_contrib,
+				median_t,
+				median_dTdt,
+				median_valid,
+				dL_dmedian_depth,
+				dL_dray_planes,
+				kernel_size,
+				median_depth_opacity_grad,
+				median_depth_densify_grad,
+				sorted_tile_ids);
+		}
 		cudaEventRecord(ev_med_done, s_med_bwd);
 	}
 

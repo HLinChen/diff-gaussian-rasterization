@@ -9,6 +9,7 @@
  * For inquiries contact  george.drettakis@inria.fr
  */
 
+#include <cstdlib>
 #include "rasterizer_impl.h"
 #include <iostream>
 #include <fstream>
@@ -193,6 +194,80 @@ __global__ void prepareLptTilesCUDA(int num_tiles, const uint2* __restrict__ ran
 	const uint2 r = ranges[idx];
 	tile_keys[idx] = 0xFFFFFFFFu - (r.y - r.x);
 	tile_ids[idx] = (uint32_t)idx;
+}
+
+static int getSort32BitFlag()
+{
+	static int flag = -1;
+	if (flag < 0)
+	{
+		const char* e = std::getenv("VCR_SORT_32BIT");
+		flag = (e && e[0] == '1') ? 1 : 0;
+	}
+	return flag;
+}
+
+__global__ void duplicateWithKeysSnug32(
+	int P,
+	const float2* points_xy,
+	const float4* conic_opacity,
+	const float* depths,
+	const uint32_t* offsets,
+	uint32_t* gaussian_keys_unsorted,
+	uint32_t* gaussian_values_unsorted,
+	int* radii,
+	int W, int H,
+	dim3 grid)
+{
+	auto idx = cg::this_grid().thread_rank();
+	if (idx >= P)
+		return;
+
+	if (radii[idx] > 0)
+	{
+		uint32_t off = (idx == 0) ? 0 : offsets[idx - 1];
+		uint2 rect_min, rect_max;
+		float tau_safe;
+		const float2 p = points_xy[idx];
+		const float4 con_o = conic_opacity[idx];
+		computeAnisoTileRect(p, con_o, radii[idx], grid, rect_min, rect_max, tau_safe);
+		const uint32_t depth_hi16 = (*((uint32_t*)&depths[idx])) >> 16;
+
+		for (uint32_t y = rect_min.y; y < rect_max.y; y++)
+		{
+			for (uint32_t x = rect_min.x; x < rect_max.x; x++)
+			{
+				if (tileHitsGaussian(p, con_o, (int)x, (int)y, W, H, tau_safe))
+				{
+					uint32_t key = ((y * grid.x + x) << 16) | depth_hi16;
+					gaussian_keys_unsorted[off] = key;
+					gaussian_values_unsorted[off] = idx;
+					off++;
+				}
+			}
+		}
+	}
+}
+
+__global__ void identifyTileRanges32(int L, const uint32_t* point_list_keys, uint2* ranges)
+{
+	auto idx = cg::this_grid().thread_rank();
+	if (idx >= L)
+		return;
+	const uint32_t currtile = point_list_keys[idx] >> 16;
+	if (idx == 0)
+		ranges[currtile].x = 0;
+	else
+	{
+		const uint32_t prevtile = point_list_keys[idx - 1] >> 16;
+		if (currtile != prevtile)
+		{
+			ranges[prevtile].y = idx;
+			ranges[currtile].x = idx;
+		}
+	}
+	if (idx == L - 1)
+		ranges[currtile].y = L;
 }
 
 // Mark Gaussians as visible/invisible, based on view frustum testing
@@ -419,45 +494,80 @@ int CudaRasterizer::Rasterizer::forward(
 	char* binning_chunkptr = binningBuffer(binning_chunk_size);
 	BinningState binningState = BinningState::fromChunk(binning_chunkptr, num_rendered);
 
-	// For each instance to be rendered, produce adequate [ tile | depth ] key
-	// and corresponding duplicated Gaussian indices to be sorted (tight ellipse-tile culling)
-	duplicateWithKeysSnug << <(P + 255) / 256, 256 >> > (
-		P,
-		geomState.means2D,
-		geomState.conic_opacity,
-		geomState.depths,
-		geomState.point_offsets,
-		binningState.point_list_keys_unsorted,
-		binningState.point_list_unsorted,
-		radii,
-		width, height,
-		tile_grid)
-	CHECK_CUDA(, debug)
+	const int num_tiles = (int)(tile_grid.x * tile_grid.y);
+	const bool use_32bit_sort = getSort32BitFlag() && (num_tiles < 65536);
+	int bit = getHigherMsb(num_tiles);
 
-	int bit = getHigherMsb(tile_grid.x * tile_grid.y);
+	if (use_32bit_sort)
+	{
+		uint32_t* keys_in_32 = reinterpret_cast<uint32_t*>(binningState.point_list_keys_unsorted);
+		uint32_t* keys_out_32 = reinterpret_cast<uint32_t*>(binningState.point_list_keys);
+		duplicateWithKeysSnug32 << <(P + 255) / 256, 256 >> > (
+			P,
+			geomState.means2D,
+			geomState.conic_opacity,
+			geomState.depths,
+			geomState.point_offsets,
+			keys_in_32,
+			binningState.point_list_unsorted,
+			radii,
+			width, height,
+			tile_grid);
+		CHECK_CUDA(, debug)
 
-	// Sort complete list of (duplicated) Gaussian indices by keys
-	CHECK_CUDA(cub::DeviceRadixSort::SortPairs(
-		binningState.list_sorting_space,
-		binningState.sorting_size,
-		binningState.point_list_keys_unsorted, binningState.point_list_keys,
-		binningState.point_list_unsorted, binningState.point_list,
-		num_rendered, 0, 32 + bit), debug)
+		CHECK_CUDA(cub::DeviceRadixSort::SortPairs(
+			binningState.list_sorting_space,
+			binningState.sorting_size,
+			keys_in_32, keys_out_32,
+			binningState.point_list_unsorted, binningState.point_list,
+			num_rendered, 0, 16 + bit), debug)
 
-	CHECK_CUDA(cudaMemset(imgState.ranges, 0, tile_grid.x * tile_grid.y * sizeof(uint2)), debug);
-	// Always clear max_contrib so BACKWARD::renderCUDA can safely skip occluded tail batches.
-	CHECK_CUDA(cudaMemset(imgState.max_contrib, 0, tile_grid.x * tile_grid.y * sizeof(uint32_t)), debug);
+		CHECK_CUDA(cudaMemset(imgState.ranges, 0, num_tiles * sizeof(uint2)), debug);
+		CHECK_CUDA(cudaMemset(imgState.max_contrib, 0, num_tiles * sizeof(uint32_t)), debug);
+		if (num_rendered > 0)
+			identifyTileRanges32 << <(num_rendered + 255) / 256, 256 >> > (
+				num_rendered, keys_out_32, imgState.ranges);
+		CHECK_CUDA(, debug);
+	}
+	else
+	{
+		// For each instance to be rendered, produce adequate [ tile | depth ] key
+		// and corresponding duplicated Gaussian indices to be sorted (tight ellipse-tile culling)
+		duplicateWithKeysSnug << <(P + 255) / 256, 256 >> > (
+			P,
+			geomState.means2D,
+			geomState.conic_opacity,
+			geomState.depths,
+			geomState.point_offsets,
+			binningState.point_list_keys_unsorted,
+			binningState.point_list_unsorted,
+			radii,
+			width, height,
+			tile_grid)
+		CHECK_CUDA(, debug)
 
-	// Identify start and end of per-tile workloads in sorted list
-	if (num_rendered > 0)
-		identifyTileRanges << <(num_rendered + 255) / 256, 256 >> > (
-			num_rendered,
-			binningState.point_list_keys,
-			imgState.ranges);
-	CHECK_CUDA(, debug);
+		// Sort complete list of (duplicated) Gaussian indices by keys
+		CHECK_CUDA(cub::DeviceRadixSort::SortPairs(
+			binningState.list_sorting_space,
+			binningState.sorting_size,
+			binningState.point_list_keys_unsorted, binningState.point_list_keys,
+			binningState.point_list_unsorted, binningState.point_list,
+			num_rendered, 0, 32 + bit), debug)
+
+		CHECK_CUDA(cudaMemset(imgState.ranges, 0, num_tiles * sizeof(uint2)), debug);
+		// Always clear max_contrib so BACKWARD::renderCUDA can safely skip occluded tail batches.
+		CHECK_CUDA(cudaMemset(imgState.max_contrib, 0, num_tiles * sizeof(uint32_t)), debug);
+
+		// Identify start and end of per-tile workloads in sorted list
+		if (num_rendered > 0)
+			identifyTileRanges << <(num_rendered + 255) / 256, 256 >> > (
+				num_rendered,
+				binningState.point_list_keys,
+				imgState.ranges);
+		CHECK_CUDA(, debug);
+	}
 
 	// LPT tile load-balancing: sort tiles descending by Gaussian count (~15 us for 5k tiles).
-	const int num_tiles = (int)(tile_grid.x * tile_grid.y);
 	if (num_tiles > 0)
 	{
 		prepareLptTilesCUDA << <(num_tiles + 255) / 256, 256 >> > (
