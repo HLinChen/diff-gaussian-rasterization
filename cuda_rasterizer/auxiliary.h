@@ -26,9 +26,9 @@
 #define DEPTH2_OFFSET 10
 #define OUTPUT_CHANNELS 3 + 1 + 3 + 1 + NUM_OBJECTS + NUM_DIST + NUM_DEPTH2 // RGB + depth + normal + alpha+ object ids + distortion 
 
-// distortion helper macros
-#define NEAR_PLANE 0.2
-#define FAR_PLANE 100.0
+// distortion helper macros (FP32 literals avoid innermost-loop F2D + DSETP)
+#define NEAR_PLANE 0.2f
+#define FAR_PLANE 100.0f
 #define DETACH_WEIGHT 1
 
 // Spherical harmonics coefficients

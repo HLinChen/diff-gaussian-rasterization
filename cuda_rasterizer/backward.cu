@@ -794,6 +794,22 @@ __device__ __forceinline__ float warpReduceSum(float val)
 	return val;
 }
 
+__device__ __forceinline__ void warpReduceAtomicAdd(
+	float val, bool active, bool single_hit, int lane, float* dst)
+{
+	const float s = warpReduceSum(val);
+	if (lane == 0 && s != 0.0f)
+		atomicAdd(dst, s);
+}
+
+__device__ __forceinline__ void warpReduceAtomicAddFloat3(
+	float val, bool active, bool single_hit, int lane, float3* dst, int idx, int ch)
+{
+	const float s = warpReduceSum(val);
+	if (lane == 0 && s != 0.0f)
+		atomicAddFloat3Channel(dst, idx, ch, s);
+}
+
 // Dedicated GGGS continuous median-depth backward kernel.
 // Split from BACKWARD::renderCUDA so main backward drops below 80 regs (3+ blocks/SM)
 // and this kernel carries zero color/normal/depth/object state.
@@ -904,6 +920,8 @@ medianDepthBackwardCUDA(
 		const int batch_end = min(BLOCK_SIZE, m_toDo);
 		for (int j = 0; j < batch_end; j++)
 		{
+			if (__all_sync(0xffffffffu, m_done))
+				break;
 			const bool active = !m_done;
 			if (active)
 			{
@@ -927,7 +945,7 @@ medianDepthBackwardCUDA(
 				d = { xy.x - pixf.x, xy.y - pixf.y };
 				con_o = collected_conic_opacity[j];
 				const float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
-				if (power <= 0.0f)
+				if (power <= 0.0f && power >= -5.542f)
 				{
 					G = exp(power);
 					const float alpha = min(0.99f, con_o.w * G);
@@ -939,10 +957,10 @@ medianDepthBackwardCUDA(
 						const bool behind_peak = (t_med > t_peak);
 						const float t_delta = (t_med - t_peak) * rsigma;
 						const float abs_delta = fabsf(t_delta);
-						if (behind_peak || abs_delta < 7.5f)
+						if (behind_peak || abs_delta < 8.0f)
 						{
 							hit = true;
-							in_gauss = (rsigma > 0.0f) && (abs_delta < 7.5f);
+							in_gauss = (rsigma > 0.0f) && (abs_delta < 8.0f);
 							float G_exp = 0.0f;
 							float dL_dGt = 0.0f;
 							if (in_gauss)
@@ -974,20 +992,16 @@ medianDepthBackwardCUDA(
 				{
 					const float dL_ddelx_m = in_gauss ? (dL_dt_peak * rp.x * ddelx_dx) : 0.0f;
 					const float dL_ddely_m = in_gauss ? (dL_dt_peak * rp.y * ddely_dy) : 0.0f;
-					const float absx = fabsf(dL_ddelx_m);
-					const float absy = fabsf(dL_ddely_m);
 					const float s_mx = warpReduceSum(dL_ddelx_m);
 					const float s_my = warpReduceSum(dL_ddely_m);
-					const float s_ax = warpReduceSum(absx);
-					const float s_ay = warpReduceSum(absy);
+					const float s_ax = warpReduceSum(fabsf(dL_ddelx_m));
+					const float s_ay = warpReduceSum(fabsf(dL_ddely_m));
 					if (lane == 0)
 					{
 						if (s_mx != 0.0f) atomicAdd(&dL_dmean2D[global_id].x, s_mx);
 						if (s_my != 0.0f) atomicAdd(&dL_dmean2D[global_id].y, s_my);
-						if (s_ax + s_ay != 0.0f) atomicAdd(&dL_dmean2D[global_id].z, s_ax + s_ay);
 						if (s_ax != 0.0f) atomicAdd(&dL_dmean2D_densify[global_id].x, s_ax);
 						if (s_ay != 0.0f) atomicAdd(&dL_dmean2D_densify[global_id].y, s_ay);
-						if (s_ax + s_ay != 0.0f) atomicAdd(&dL_dmean2D_densify[global_id].z, s_ax + s_ay);
 					}
 				}
 				const float s_rpx = warpReduceSum(in_gauss ? (dL_dt_peak * d.x) : 0.0f);
@@ -1019,8 +1033,7 @@ medianDepthBackwardCUDA(
 			if (median_depth_opacity_grad)
 			{
 				const float coef = collected_coefs[j];
-				const float g_raw = hit ? (G * dL_dalpha_m) : 0.0f;
-				const float s_raw = warpReduceSum(g_raw);
+				const float s_raw = warpReduceSum(hit ? (G * dL_dalpha_m) : 0.0f);
 				if (lane == 0 && s_raw != 0.0f)
 				{
 					atomicAdd(&(dL_dopacity[global_id]), s_raw * coef);
@@ -1033,8 +1046,8 @@ medianDepthBackwardCUDA(
 }
 
 // Backward version of the rendering procedure.
-template <uint32_t C, uint32_t O, bool ANALYTIC_NORMAL>
-__global__ void __launch_bounds__(BLOCK_X * BLOCK_Y)
+template <uint32_t C, uint32_t O, bool ANALYTIC_NORMAL, bool HAS_PY_NORMALS, bool HAS_DIRS, bool HAS_OBJECTS, bool HAS_KERNEL_SIZE>
+__global__ void __launch_bounds__(BLOCK_X * BLOCK_Y, 3)
 renderCUDA(
 	const uint2* __restrict__ ranges,
 	const uint32_t* __restrict__ point_list,
@@ -1100,11 +1113,11 @@ renderCUDA(
 	__shared__ float3 collected_xyz[BLOCK_SIZE];
 	__shared__ float4 collected_conic_opacity[BLOCK_SIZE];
 	__shared__ float collected_colors[C * BLOCK_SIZE];
-	__shared__ float collected_depths[BLOCK_SIZE];
-	__shared__ float collected_normals[3 * BLOCK_SIZE];
-	__shared__ float collected_objects[O * BLOCK_SIZE];
+	__shared__ float collected_depths[(!HAS_DIRS) ? BLOCK_SIZE : 1];
+	__shared__ float collected_normals[HAS_PY_NORMALS ? (3 * BLOCK_SIZE) : 1];
+	__shared__ float collected_objects[HAS_OBJECTS ? (O * BLOCK_SIZE) : 1];
 	__shared__ bool collected_inside[BLOCK_SIZE];
-	__shared__ float collected_coefs[BLOCK_SIZE];
+	__shared__ float collected_coefs[HAS_KERNEL_SIZE ? BLOCK_SIZE : 1];
 	__shared__ float3 collected_anormals[ANALYTIC_NORMAL ? BLOCK_SIZE : 1];
 
 	// In the forward, we stored the final value for T, the
@@ -1112,6 +1125,7 @@ renderCUDA(
 	const float T_final = inside ? final_Ts[pix_id] : 0;
 	float T = T_final;
 	const float weight_final = inside ? alpha[pix_id] : 1; // 1 ??
+	const float inv_weight_final = 1.0f / weight_final;
 	const float depth_final = inside ? depth[pix_id] : 1;
 
 
@@ -1130,6 +1144,7 @@ renderCUDA(
 	// We start from the back. The ID of the last contributing
 	// Gaussian is known from each pixel from the forward.
 	const int last_contributor = inside ? n_contrib[pix_id] : 0;
+	const int warp_max_c = __reduce_max_sync(0xffffffffu, last_contributor);
 
 	float accum_rec[C] = { 0 };
 	float dL_dpixel[C];
@@ -1141,16 +1156,19 @@ renderCUDA(
 	float dL_dpixel_depth1;
 	float dL_dpixel_depth2;
 	float accum_normal_rec[3] = { 0 };
-	float accum_normal_rec2[3] = { 0 };
+	float accum_normal_rec2 = 0;
 	float dL_dpixel_normal[3];
-	float accum_rec_obj[O] = { 0 };
-	float dL_dpixel_obj[O];
+	float accum_rec_obj[HAS_OBJECTS ? O : 1] = { 0 };
+	float dL_dpixel_obj[HAS_OBJECTS ? O : 1];
 	float accum_alpha_rec = 0;
 	float dL_dalpha;
 	float3 dir_pix;
+	float bg_dot_dpixel = 0.0f;
 	if (inside) {
-		for (int i = 0; i < C; i++)
+		for (int i = 0; i < C; i++) {
 			dL_dpixel[i] = dL_dpixels[i * H * W + pix_id];
+			bg_dot_dpixel += bg_color[i] * dL_dpixel[i];
+		}
 
 		dL_dpixel_depth = dL_dpixels[DEPTH_OFFSET * H * W + pix_id];
 		if (NUM_DEPTH2) {
@@ -1159,13 +1177,13 @@ renderCUDA(
 		}
 		for (int i = 0; i < 3; i++)
 			dL_dpixel_normal[i] = dL_dpixels[(NORMAL_OFFSET + i) * H * W + pix_id];
-		if (objects != nullptr) {
+		if constexpr (HAS_OBJECTS) {
 			for (int i = 0; i < O; i++)
 				dL_dpixel_obj[i] = dL_dpixels[(OBJECT_OFFSET + i) * H * W + pix_id];
 		}
 		dL_dalpha = dL_dpixels[ALPHA_OFFSET * H * W + pix_id];
 
-		if (dirs != nullptr)
+		if constexpr (HAS_DIRS)
 		{
 			dir_pix = {dirs[pix_id], dirs[H * W + pix_id], dirs[2 * H * W + pix_id]};
 		}
@@ -1175,7 +1193,7 @@ renderCUDA(
 	float last_color[C] = { 0 };
 	float last_depth = 0;
 	float last_normal[3] = { 0 };
-	float last_object[O] = { 0 };
+	float last_object[HAS_OBJECTS ? O : 1] = { 0 };
 
 	// Gradient of pixel coordinate w.r.t. normalized
 	// screen-space viewport corrdinates (-1 to 1)
@@ -1186,7 +1204,6 @@ renderCUDA(
 	// (e.g. depth_mode == "median"): saves 6 zero atomicAdds + division per hit
 	// and prevents grazing-angle pro_dot == 0 from producing 0 * inf = NaN.
 	const bool has_depth_grad = inside && ((dL_dpixel_depth != 0.0f) || (NUM_DEPTH2 != 0) || (NUM_DIST != 0));
-	const bool py_normals = (!ANALYTIC_NORMAL) || (normals != nullptr);
 
 	// Traverse all Gaussians
 	for (int i = 0; i < rounds; i++, toDo -= BLOCK_SIZE)
@@ -1204,26 +1221,31 @@ renderCUDA(
 			collected_conic_opacity[block.thread_rank()] = conic_opacity[coll_id];
 			for (int ch = 0; ch < C; ch++)
 				collected_colors[ch * BLOCK_SIZE + block.thread_rank()] = colors[coll_id * C + ch];
-			collected_depths[block.thread_rank()] = depths[coll_id];
-			// `normals` may legitimately be null when the analytic normal is on
-			// and no `normals_precomp` was supplied (see the forward).
-			if (py_normals)
+			if constexpr (!HAS_DIRS)
+				collected_depths[block.thread_rank()] = depths[coll_id];
+			if constexpr (HAS_PY_NORMALS)
 				for (int ch = 0; ch < 3; ch++)
 					collected_normals[ch * BLOCK_SIZE + block.thread_rank()] = normals[coll_id * 3 + ch];
-			if (objects != nullptr) {
+			if constexpr (HAS_OBJECTS) {
 				for (int ch = 0; ch < O; ch++)
 					collected_objects[ch * BLOCK_SIZE + block.thread_rank()] = objects[coll_id * O + ch];
 			}
 			collected_inside[block.thread_rank()] = inside_gs[coll_id];
-			collected_coefs[block.thread_rank()] = coefs[coll_id];
-			if (ANALYTIC_NORMAL)
+			if constexpr (HAS_KERNEL_SIZE)
+				collected_coefs[block.thread_rank()] = coefs[coll_id];
+			if constexpr (ANALYTIC_NORMAL)
 				collected_anormals[block.thread_rank()] = ray_plane_normals[coll_id];
 		}
 		block.sync();
 
+		// Skip entire batch for warps whose highest contributing pixel has not yet been reached.
+		const int batch_end = min(BLOCK_SIZE, toDo);
+		const int batch_min_contrib = max_c - i * BLOCK_SIZE - batch_end;
+		if (batch_min_contrib >= warp_max_c)
+			continue;
+
 		// Warp-uniform traversal over current batch so __ballot_sync and
 		// warpReduceSum execute with full-warp masks and zero divergence UB.
-		const int batch_end = min(BLOCK_SIZE, toDo);
 		for (int j = 0; j < batch_end; j++)
 		{
 			const uint32_t cur_contrib = (uint32_t)(max_c - i * BLOCK_SIZE - j - 1);
@@ -1244,7 +1266,7 @@ renderCUDA(
 			if (hit)
 			{
 				const float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
-				if (power > 0.0f)
+				if (power > 0.0f || power < -5.542f)
 				{
 					hit = false;
 				}
@@ -1258,19 +1280,23 @@ renderCUDA(
 					}
 					else
 					{
-						if (ANALYTIC_NORMAL)
+						if constexpr (ANALYTIC_NORMAL)
 						{
 							normal_out = collected_anormals[j];
-							normal_geo = py_normals
-								? float3{ collected_normals[j], collected_normals[BLOCK_SIZE + j], collected_normals[2 * BLOCK_SIZE + j] }
-								: normal_out;
+							if constexpr (HAS_PY_NORMALS)
+								normal_geo = float3{ collected_normals[j], collected_normals[BLOCK_SIZE + j], collected_normals[2 * BLOCK_SIZE + j] };
+							else
+								normal_geo = normal_out;
 						}
 						else
 						{
 							normal_geo = { collected_normals[j], collected_normals[BLOCK_SIZE + j], collected_normals[2 * BLOCK_SIZE + j] };
 							normal_out = normal_geo;
 						}
-						c_d = (dirs != nullptr) ? intersect(xyz, normal_geo, dir_pix) : collected_depths[j];
+						if constexpr (HAS_DIRS)
+							c_d = intersect(xyz, normal_geo, dir_pix);
+						else
+							c_d = collected_depths[j];
 						if (c_d < NEAR_PLANE)
 							hit = false;
 					}
@@ -1382,6 +1408,9 @@ renderCUDA(
 				}
 
 				const unsigned int wnd_mask = __ballot_sync(0xffffffffu, write_normal_depth);
+				if (hit)
+					accum_normal_rec2 = last_alpha + (1.f - last_alpha) * accum_normal_rec2;
+				const float one_minus_anr2 = 1.0f - accum_normal_rec2;
 				for (int ch = 0; ch < 3; ch++)
 				{
 					float g_nb = 0.0f;
@@ -1389,27 +1418,25 @@ renderCUDA(
 					{
 						const float n = index(normal_out, ch);
 						accum_normal_rec[ch] = last_alpha * last_normal[ch] + (1.f - last_alpha) * accum_normal_rec[ch];
-						accum_normal_rec2[ch] = last_alpha + (1.f - last_alpha) * accum_normal_rec2[ch];
 						last_normal[ch] = n;
 						const float dL_dchannel = dL_dpixel_normal[ch];
-						dL_dopa += (((n - accum_normal_rec[ch]) - last_normal[ch] * (1 - accum_normal_rec2[ch])) / weight_final) * dL_dchannel;
-						g_nb = (dchannel_dnormal / weight_final) * dL_dchannel;
+						dL_dopa += (((n - accum_normal_rec[ch]) - last_normal[ch] * one_minus_anr2) * inv_weight_final) * dL_dchannel;
+						g_nb = (dchannel_dnormal * inv_weight_final) * dL_dchannel;
 					}
 					const float s_nb = warpReduceSum(g_nb);
 					if (lane == 0 && s_nb != 0.0f)
 					{
-						if (ANALYTIC_NORMAL)
+						if constexpr (ANALYTIC_NORMAL)
 							atomicAddFloat3Channel(dL_dray_plane_normals, global_id, ch, s_nb);
 						else
 							atomicAdd(&(dL_dnormals[global_id * 3 + ch]), s_nb);
 					}
 					if (wnd_mask != 0u)
 					{
-						const float g_nd = write_normal_depth ? index(dL_dnormal_depth, ch) : 0.0f;
-						const float s_nd = warpReduceSum(g_nd);
+						const float s_nd = warpReduceSum(write_normal_depth ? index(dL_dnormal_depth, ch) : 0.0f);
 						if (lane == 0 && s_nd != 0.0f)
 						{
-							if (py_normals)
+							if constexpr (HAS_PY_NORMALS)
 								atomicAdd(&(dL_dnormals[global_id * 3 + ch]), s_nd);
 							else
 								atomicAddFloat3Channel(dL_dray_plane_normals, global_id, ch, s_nd);
@@ -1418,7 +1445,7 @@ renderCUDA(
 				}
 			}
 
-			if (objects != nullptr) {
+			if constexpr (HAS_OBJECTS) {
 				for (int ch = 0; ch < O; ch++)
 				{
 					float g_obj = 0.0f;
@@ -1450,9 +1477,6 @@ renderCUDA(
 				last_alpha = alpha;
 				last_depth = c_d;
 
-				float bg_dot_dpixel = 0;
-				for (int ch = 0; ch < C; ch++)
-					bg_dot_dpixel += bg_color[ch] * dL_dpixel[ch];
 				dL_dopa += (-T_final / (1.f - alpha)) * bg_dot_dpixel;
 
 				dL_dG = con_o.w * dL_dopa;
@@ -1486,13 +1510,19 @@ renderCUDA(
 				if (s_cw != 0.0f) atomicAdd(&dL_dconic2D[global_id].w, s_cw);
 			}
 
-			const float coef = collected_coefs[j];
 			const float s_op_raw = warpReduceSum(hit ? (G * dL_dopa) : 0.0f);
 			if (lane == 0 && s_op_raw != 0.0f)
 			{
-				atomicAdd(&(dL_dopacity[global_id]), s_op_raw * coef);
-				if (kernel_size > 0.0f)
+				if constexpr (HAS_KERNEL_SIZE)
+				{
+					const float coef = collected_coefs[j];
+					atomicAdd(&(dL_dopacity[global_id]), s_op_raw * coef);
 					atomicAdd(&dL_dconic2D[global_id].z, s_op_raw);
+				}
+				else
+				{
+					atomicAdd(&(dL_dopacity[global_id]), s_op_raw);
+				}
 			}
 		}
 	}
@@ -1659,9 +1689,27 @@ void BACKWARD::render(
 	float3* dL_dray_plane_normals,
 	const bool use_analytic_normal)
 {
+	// Overlap medianDepthBackwardCUDA with BACKWARD::renderCUDA on a dedicated non-blocking stream.
+	// Both kernels only update shared gradient buffers via atomicAdd and read read-only forward state.
+	static cudaStream_t s_med_bwd = nullptr;
+	static cudaEvent_t ev_bwd_start = nullptr;
+	static cudaEvent_t ev_med_done = nullptr;
+	static int s_med_dev = -1;
+	int cur_dev = 0;
+	cudaGetDevice(&cur_dev);
 	if (return_median_depth)
 	{
-		medianDepthBackwardCUDA << <grid, block >> >(
+		if (s_med_bwd == nullptr || s_med_dev != cur_dev)
+		{
+			if (s_med_bwd != nullptr) { cudaStreamDestroy(s_med_bwd); cudaEventDestroy(ev_bwd_start); cudaEventDestroy(ev_med_done); }
+			cudaStreamCreateWithFlags(&s_med_bwd, cudaStreamNonBlocking);
+			cudaEventCreateWithFlags(&ev_bwd_start, cudaEventDisableTiming);
+			cudaEventCreateWithFlags(&ev_med_done, cudaEventDisableTiming);
+			s_med_dev = cur_dev;
+		}
+		cudaEventRecord(ev_bwd_start, 0);
+		cudaStreamWaitEvent(s_med_bwd, ev_bwd_start, 0);
+		medianDepthBackwardCUDA << <grid, block, 0, s_med_bwd >> >(
 			ranges,
 			point_list,
 			W, H,
@@ -1685,10 +1733,11 @@ void BACKWARD::render(
 			kernel_size,
 			median_depth_opacity_grad,
 			median_depth_densify_grad);
+		cudaEventRecord(ev_med_done, s_med_bwd);
 	}
 
-#define RENDER_BACKWARD_CUDA_CALL(ANALYTIC_FLAG)                                    \
-	renderCUDA<NUM_CHANNELS, NUM_OBJECTS, ANALYTIC_FLAG> << <grid, block >> >(      \
+#define RENDER_BACKWARD_CUDA_CALL(ANALYTIC_FLAG, PY_NORM_FLAG, DIRS_FLAG, OBJ_FLAG, KS_FLAG) \
+	renderCUDA<NUM_CHANNELS, NUM_OBJECTS, ANALYTIC_FLAG, PY_NORM_FLAG, DIRS_FLAG, OBJ_FLAG, KS_FLAG> << <grid, block >> >( \
 		ranges,                                                                     \
 		point_list,                                                                 \
 		W, H,                                                                       \
@@ -1722,10 +1771,72 @@ void BACKWARD::render(
 		ray_plane_normals,                                                          \
 		dL_dray_plane_normals)
 
-	if (use_analytic_normal)
-		RENDER_BACKWARD_CUDA_CALL(true);
-	else
-		RENDER_BACKWARD_CUDA_CALL(false);
+	const bool has_py_normals = (!use_analytic_normal) || (normals != nullptr);
+	const bool has_dirs = (dirs != nullptr);
+	const bool has_objects = (objects != nullptr);
+	const bool has_ks = (kernel_size > 0.0f);
+
+	// Hot paths first (analytic normal + dirs + kernel_size==0, with/without objects).
+	if (use_analytic_normal && !has_py_normals && has_dirs && !has_ks) {
+		if (has_objects)
+			RENDER_BACKWARD_CUDA_CALL(true, false, true, true, false);
+		else
+			RENDER_BACKWARD_CUDA_CALL(true, false, true, false, false);
+	} else if (use_analytic_normal) {
+		if (has_py_normals) {
+			if (has_dirs) {
+				if (has_objects) {
+					if (has_ks) RENDER_BACKWARD_CUDA_CALL(true, true, true, true, true);
+					else        RENDER_BACKWARD_CUDA_CALL(true, true, true, true, false);
+				} else {
+					if (has_ks) RENDER_BACKWARD_CUDA_CALL(true, true, true, false, true);
+					else        RENDER_BACKWARD_CUDA_CALL(true, true, true, false, false);
+				}
+			} else {
+				if (has_objects) {
+					if (has_ks) RENDER_BACKWARD_CUDA_CALL(true, true, false, true, true);
+					else        RENDER_BACKWARD_CUDA_CALL(true, true, false, true, false);
+				} else {
+					if (has_ks) RENDER_BACKWARD_CUDA_CALL(true, true, false, false, true);
+					else        RENDER_BACKWARD_CUDA_CALL(true, true, false, false, false);
+				}
+			}
+		} else {
+			if (has_dirs) {
+				if (has_objects) RENDER_BACKWARD_CUDA_CALL(true, false, true, true, true);
+				else             RENDER_BACKWARD_CUDA_CALL(true, false, true, false, true);
+			} else {
+				if (has_objects) {
+					if (has_ks) RENDER_BACKWARD_CUDA_CALL(true, false, false, true, true);
+					else        RENDER_BACKWARD_CUDA_CALL(true, false, false, true, false);
+				} else {
+					if (has_ks) RENDER_BACKWARD_CUDA_CALL(true, false, false, false, true);
+					else        RENDER_BACKWARD_CUDA_CALL(true, false, false, false, false);
+				}
+			}
+		}
+	} else {
+		if (has_dirs) {
+			if (has_objects) {
+				if (has_ks) RENDER_BACKWARD_CUDA_CALL(false, true, true, true, true);
+				else        RENDER_BACKWARD_CUDA_CALL(false, true, true, true, false);
+			} else {
+				if (has_ks) RENDER_BACKWARD_CUDA_CALL(false, true, true, false, true);
+				else        RENDER_BACKWARD_CUDA_CALL(false, true, true, false, false);
+			}
+		} else {
+			if (has_objects) {
+				if (has_ks) RENDER_BACKWARD_CUDA_CALL(false, true, false, true, true);
+				else        RENDER_BACKWARD_CUDA_CALL(false, true, false, true, false);
+			} else {
+				if (has_ks) RENDER_BACKWARD_CUDA_CALL(false, true, false, false, true);
+				else        RENDER_BACKWARD_CUDA_CALL(false, true, false, false, false);
+			}
+		}
+	}
 
 #undef RENDER_BACKWARD_CUDA_CALL
+
+	if (return_median_depth)
+		cudaStreamWaitEvent(0, ev_med_done, 0);
 }

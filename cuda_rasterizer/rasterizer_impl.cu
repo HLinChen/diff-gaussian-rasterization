@@ -621,12 +621,13 @@ int CudaRasterizer::Rasterizer::evaluateTransmittance(
 		pointBinningState.point_list_unsorted,
 		tile_grid), debug)
 
+	// Low 32 bits of point keys are identically zero (tile_id << 32); sort only [32, 32 + bit).
 	CHECK_CUDA(cub::DeviceRadixSort::SortPairs(
 		pointBinningState.list_sorting_space,
 		pointBinningState.sorting_size,
 		pointBinningState.point_list_keys_unsorted, pointBinningState.point_list_keys,
 		pointBinningState.point_list_unsorted, pointBinningState.point_list,
-		num_evaluation, 0, 32 + bit), debug)
+		num_evaluation, 32, 32 + bit), debug)
 
 	// Mandatory: tiles without any point must have a {0, 0} range, otherwise
 	// countPointBatches / the query kernel read uninitialised memory.

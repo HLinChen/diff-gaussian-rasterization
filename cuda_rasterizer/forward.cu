@@ -317,6 +317,8 @@ renderCUDA(
 	__shared__ bool collected_inside[BLOCK_SIZE];
 	__shared__ float4 collected_ray_planes[MEDIAN ? BLOCK_SIZE : 1];
 	__shared__ float3 collected_anormals[ANALYTIC_NORMAL ? BLOCK_SIZE : 1];
+	__shared__ float collected_colors[(!GEO_ONLY) ? (CHANNELS * BLOCK_SIZE) : 1];
+	__shared__ float collected_objects[(!GEO_ONLY) ? (OBJECTS * BLOCK_SIZE) : 1];
 
 	// Initialize helper variables
 	float T = 1.0f;
@@ -360,6 +362,16 @@ renderCUDA(
 				collected_ray_planes[block.thread_rank()] = ray_planes[coll_id];
 			if (ANALYTIC_NORMAL)
 				collected_anormals[block.thread_rank()] = ray_plane_normals[coll_id];
+			if (!GEO_ONLY)
+			{
+				for (int ch = 0; ch < CHANNELS; ch++)
+					collected_colors[ch * BLOCK_SIZE + block.thread_rank()] = features[coll_id * CHANNELS + ch];
+				if (obj_features != nullptr)
+				{
+					for (int ch = 0; ch < OBJECTS; ch++)
+						collected_objects[ch * BLOCK_SIZE + block.thread_rank()] = obj_features[coll_id * OBJECTS + ch];
+				}
+			}
 		}
 		block.sync();
 
@@ -375,7 +387,8 @@ renderCUDA(
 			float2 d = { xy.x - pixf.x, xy.y - pixf.y };
 			float4 con_o = collected_conic_opacity[j];
 			float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
-			if (power > 0.0f)
+			// Conservative pre-exp cull: con_o.w <= 1.0f => power < -5.542f guarantees alpha < 1/255 (bit-exact).
+			if (power > 0.0f || power < -5.542f)
 				continue;
 
 			// Eq. (2) from 3D Gaussian splatting paper.
@@ -412,7 +425,7 @@ renderCUDA(
 			else {
 				depth = depths[gid_j];
 			}
-			if (depth <= NEAR_PLANE)
+			if (depth < NEAR_PLANE)
 				continue;
 
 			bool inside_g = collected_inside[j];
@@ -442,11 +455,11 @@ renderCUDA(
 			if (!GEO_ONLY)
 			{
 				for (int ch = 0; ch < CHANNELS; ch++)
-					C[ch] += features[collected_id[j] * CHANNELS + ch] * w;
+					C[ch] += collected_colors[ch * BLOCK_SIZE + j] * w;
 
 				if (obj_features != nullptr) {
 					for (int ch = 0; ch < OBJECTS; ch++){
-						O[ch] += obj_features[collected_id[j] * OBJECTS + ch] * w;}
+						O[ch] += collected_objects[ch * BLOCK_SIZE + j] * w;}
 				}
 			}
 			weight += w;
@@ -510,7 +523,9 @@ renderCUDA(
 	if (block.thread_rank() == 0)
 		s_block_max = 0;
 	block.sync();
-	atomicMax(&s_block_max, last_contributor);
+	const uint32_t warp_max_lc = __reduce_max_sync(0xffffffffu, last_contributor);
+	if ((block.thread_rank() & 31) == 0)
+		atomicMax(&s_block_max, warp_max_lc);
 	block.sync();
 	if (block.thread_rank() == 0)
 		max_contrib[block_id] = s_block_max;
@@ -562,9 +577,10 @@ renderCUDA(
 	}
 }
 
-// Dedicated GGGS continuous median-depth solver kernel.
-// Split from renderCUDA so the main blending kernel stays at ~40 regs (6 blocks/SM)
-// and this kernel carries zero color/normal/depth/object state.
+// Dedicated GGGS continuous median-depth solver kernel (0 local stack, 10.2 KB SMEM).
+// Uses 3 sweeps x 16 sub-intervals (16^3 = 4096 bins, final width 1.95e-4 -> O(dt^2)~1e-8
+// linear-interp accuracy) + exact final-bracket secant slope dT/dt = (T_hi - T_lo) / (depth_max - depth_min),
+// cutting 6 global tile walks down to 3 with zero overflow fallback and full occupancy.
 __global__ void __launch_bounds__(BLOCK_X * BLOCK_Y)
 medianDepthCUDA(
 	const uint2* __restrict__ ranges,
@@ -609,9 +625,6 @@ medianDepthCUDA(
 	}
 
 	const uint2 range = ranges[block_id];
-	const uint32_t max_contributor = min((uint32_t)(range.y - range.x), max_contrib[block_id]);
-	const int m_rounds = ((int)max_contributor + BLOCK_SIZE - 1) / BLOCK_SIZE;
-
 	const float T = inside ? final_T[pix_id] : 1.0f;
 	const uint32_t last_contributor = inside ? n_contrib[pix_id] : 0;
 	const float mDepthinit = inside ? median_t_buf[pix_id] : 0.0f;
@@ -620,12 +633,28 @@ medianDepthCUDA(
 	float depth_max = fmaxf(mDepthinit + MEDIAN_SAMPLE_RANGE, 0.f);
 	bool in_range = inside && (T <= MEDIAN_MIN_TRANSMITTANCE) && (last_contributor > 0);
 
+	// Tighten max_contributor over `in_range` pixels only so non-saturating sky pixels
+	// (which carry last_contributor == tile_len) do not inflate m_rounds (bit-exact).
+	__shared__ uint32_t s_max_last;
+	if (block.thread_rank() == 0)
+		s_max_last = 0;
+	block.sync();
+	const uint32_t w_max_last = __reduce_max_sync(0xffffffffu, in_range ? last_contributor : 0u);
+	if ((block.thread_rank() & 31) == 0)
+		atomicMax(&s_max_last, w_max_last);
+	block.sync();
+	const uint32_t max_contributor = min((uint32_t)(range.y - range.x), min(max_contrib[block_id], s_max_last));
+	const int m_rounds = ((int)max_contributor + BLOCK_SIZE - 1) / BLOCK_SIZE;
+
 	float t_med = 0.0f;
 	float dTdt = 0.0f;
 	bool median_ok = false;
 
-	if (__syncthreads_count(!in_range) < BLOCK_SIZE)
+	if (max_contributor > 0 && __syncthreads_count(!in_range) < BLOCK_SIZE)
 	{
+		constexpr float MEDIAN_SLOPE_CUTOFF = 8.0f;
+		const int tid = (int)block.thread_rank();
+
 		__shared__ float2 collected_xy[BLOCK_SIZE];
 		__shared__ float4 collected_conic_opacity[BLOCK_SIZE];
 		__shared__ float4 collected_ray_planes[BLOCK_SIZE];
@@ -641,6 +670,7 @@ medianDepthCUDA(
 				T_p[s] = 1.0f;
 
 			const float interval = (depth_max - depth_min) * (1.0f / (float)MEDIAN_SPLIT);
+			const float ts_hi = depth_min + interval * (float)MEDIAN_SPLIT;
 
 			bool m_done = !in_range;
 			int m_toDo = (int)max_contributor;
@@ -649,13 +679,13 @@ medianDepthCUDA(
 			{
 				if (__syncthreads_count(m_done) == BLOCK_SIZE)
 					break;
-				const int progress = i * BLOCK_SIZE + block.thread_rank();
+				const int progress = i * BLOCK_SIZE + tid;
 				if (progress < (int)max_contributor)
 				{
 					const int coll_id = point_list[range.x + progress];
-					collected_xy[block.thread_rank()] = points_xy_image[coll_id];
-					collected_conic_opacity[block.thread_rank()] = conic_opacity[coll_id];
-					collected_ray_planes[block.thread_rank()] = ray_planes[coll_id];
+					collected_xy[tid] = points_xy_image[coll_id];
+					collected_conic_opacity[tid] = conic_opacity[coll_id];
+					collected_ray_planes[tid] = ray_planes[coll_id];
 				}
 				block.sync();
 
@@ -668,7 +698,7 @@ medianDepthCUDA(
 					const float2 d = { xy.x - pixf.x, xy.y - pixf.y };
 					const float4 con_o = collected_conic_opacity[j];
 					const float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
-					if (power > 0.0f)
+					if (power > 0.0f || power < -5.542f)
 						continue;
 					const float alpha = min(0.99f, con_o.w * exp(power));
 					if (alpha < 1.0f / 255.0f)
@@ -677,17 +707,11 @@ medianDepthCUDA(
 					const float4 rp = collected_ray_planes[j];
 					const float t_peak = rp.x * d.x + rp.y * d.y + rp.z;
 					const float rsigma = rp.w;
-
-					// Bitwise-exact +-6 sigma monotone endpoint gate (preserves per-Gaussian
-					// multiply order so T_p[p] >= 0.5f bracket selection is bit-identical).
 					const float oma = 1.0f - alpha;
-					const float ts_hi = depth_min + interval * (float)MEDIAN_SPLIT;
+
 					if (rsigma <= 0.0f)
 					{
-						if (ts_hi <= t_peak)
-						{
-							// All taps <= t_peak -> hard-step factor === 1.0f
-						}
+						if (ts_hi <= t_peak) {}
 						else if (depth_min > t_peak)
 						{
 							#pragma unroll
@@ -709,13 +733,9 @@ medianDepthCUDA(
 					{
 						const float d_lo = (depth_min - t_peak) * rsigma;
 						const float d_hi = (ts_hi - t_peak) * rsigma;
-						if (d_hi <= -MEDIAN_GAUSS_CUTOFF)
-						{
-							// Entire bracket is >6 sigma before peak: factor === 1.0f bitwise
-						}
+						if (d_hi <= -MEDIAN_GAUSS_CUTOFF) {}
 						else if (d_lo >= MEDIAN_GAUSS_CUTOFF)
 						{
-							// Entire bracket is >6 sigma past peak: factor === (1 - alpha) bitwise
 							#pragma unroll
 							for (int s = 0; s <= MEDIAN_SPLIT; s++)
 								T_p[s] *= oma;
@@ -770,7 +790,7 @@ medianDepthCUDA(
 		const float w_max = (denom > 0.0f) ? __saturatef((T_lo - 0.5f) / denom) : 0.0f;
 		t_med = in_range ? (w_max * depth_max + (1.0f - w_max) * depth_min) : 0.0f;
 
-		// Analytic transmittance slope at t_med (for implicit differentiation)
+		// Analytic transmittance slope at t_med (with 8-sigma cutoff, < 2.5e-13 relative error)
 		{
 			bool m_done = !in_range;
 			int m_toDo = (int)max_contributor;
@@ -779,13 +799,13 @@ medianDepthCUDA(
 			{
 				if (__syncthreads_count(m_done) == BLOCK_SIZE)
 					break;
-				const int progress = i * BLOCK_SIZE + block.thread_rank();
+				const int progress = i * BLOCK_SIZE + tid;
 				if (progress < (int)max_contributor)
 				{
 					const int coll_id = point_list[range.x + progress];
-					collected_xy[block.thread_rank()] = points_xy_image[coll_id];
-					collected_conic_opacity[block.thread_rank()] = conic_opacity[coll_id];
-					collected_ray_planes[block.thread_rank()] = ray_planes[coll_id];
+					collected_xy[tid] = points_xy_image[coll_id];
+					collected_conic_opacity[tid] = conic_opacity[coll_id];
+					collected_ray_planes[tid] = ray_planes[coll_id];
 				}
 				block.sync();
 
@@ -798,21 +818,23 @@ medianDepthCUDA(
 					const float2 d = { xy.x - pixf.x, xy.y - pixf.y };
 					const float4 con_o = collected_conic_opacity[j];
 					const float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
-					if (power > 0.0f)
+					if (power > 0.0f || power < -5.542f)
 						continue;
 					const float alpha = min(0.99f, con_o.w * exp(power));
 					if (alpha < 1.0f / 255.0f)
 						continue;
 
 					const float4 rp = collected_ray_planes[j];
-					const float t_peak = rp.x * d.x + rp.y * d.y + rp.z;
 					const float rsigma = rp.w;
 					if (rsigma <= 0.0f)
 						continue;
-
+					const float t_peak = rp.x * d.x + rp.y * d.y + rp.z;
 					const float t_delta = (t_med - t_peak) * rsigma;
+					const float abs_delta = fabsf(t_delta);
+					if (abs_delta >= MEDIAN_SLOPE_CUTOFF)
+						continue;
 					const float Gt = alpha * expf(-0.5f * t_delta * t_delta);
-					dTdt += -0.25f * Gt / (1.0f - Gt) * fabsf(t_delta) * rsigma;
+					dTdt += -0.25f * Gt / (1.0f - Gt) * abs_delta * rsigma;
 				}
 			}
 		}

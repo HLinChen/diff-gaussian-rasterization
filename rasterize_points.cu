@@ -92,17 +92,10 @@ RasterizeGaussiansCUDA(
   // and its validity mask.  Allocated empty when not requested so that the
   // default path costs nothing.
   torch::Tensor out_median_depth = return_median_depth
-      ? torch::full({1, H, W}, 0.0, float_opts) : torch::empty({0}, float_opts);
+      ? torch::empty({1, H, W}, float_opts) : torch::empty({0}, float_opts);
   torch::Tensor out_median_valid = return_median_depth
-      ? torch::full({1, H, W}, 0.0, float_opts) : torch::empty({0}, float_opts);
-//   torch::Tensor out_color = torch::full({NUM_CHANNELS, H, W}, 0.0, float_opts);
-//   torch::Tensor out_depth = torch::full({1, H, W}, 0.0, float_opts);
-// //   torch::Tensor out_depth_var = torch::full({1, H, W}, 0.0, float_opts);
-// //   torch::Tensor out_median_depth = torch::full({1, H, W}, 0.0, float_opts);
-//   torch::Tensor out_normal = torch::full({NUM_CHANNELS, H, W}, 0.0, float_opts);
-//   torch::Tensor out_objects = torch::full({NUM_OBJECTS, H, W}, 0.0, float_opts);
-//   torch::Tensor out_alpha = torch::full({1, H, W}, 0.0, float_opts);
-  torch::Tensor radii = torch::full({P}, 0, means3D.options().dtype(torch::kInt32));
+      ? torch::empty({1, H, W}, float_opts) : torch::empty({0}, float_opts);
+  torch::Tensor radii = torch::empty({P}, means3D.options().dtype(torch::kInt32));
   
   torch::Device device(torch::kCUDA);
   torch::TensorOptions options(torch::kByte);

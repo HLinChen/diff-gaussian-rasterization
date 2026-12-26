@@ -1,13 +1,18 @@
 #include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
 #include <cuda_runtime.h>
 #include <cmath>
 
 namespace {
 
 constexpr int ADAM_THREADS = 256;
+constexpr int ROWS_PER_BLOCK = 32;
 
+// 32-row-per-block warp-ballot sparse Adam:
+// Eliminates the 64-bit integer division `tid / D` across 103M elements and skips
+// entire 32-row blocks when no Gaussian in the tile is visible (~85% invisible).
 __global__ void sparseAdamStepKernel(
-    const int64_t total,
+    const int64_t N,
     const int64_t D,
     float* __restrict__ param,
     const float* __restrict__ grad,
@@ -20,22 +25,52 @@ __global__ void sparseAdamStepKernel(
     const float inv_bc2_sqrt,
     const float eps)
 {
-    const int64_t tid = static_cast<int64_t>(blockIdx.x) * static_cast<int64_t>(blockDim.x) + threadIdx.x;
-    if (tid >= total) return;
+    __shared__ uint32_t s_vis_mask;
+    const int64_t row_base = static_cast<int64_t>(blockIdx.x) * ROWS_PER_BLOCK;
+    if (threadIdx.x < ROWS_PER_BLOCK) {
+        const int64_t r = row_base + threadIdx.x;
+        const bool v = (r < N) ? visible[r] : false;
+        const uint32_t mask = __ballot_sync(0xffffffffu, v);
+        if (threadIdx.x == 0) {
+            s_vis_mask = mask;
+        }
+    }
+    __syncthreads();
 
-    const int64_t row = tid / D;
-    if (!visible[row]) return;
+    uint32_t mask = s_vis_mask;
+    if (mask == 0u) return;
 
-    const float g = grad[tid];
-    if (!isfinite(g)) return;
+    const float one_minus_b1 = 1.0f - beta1;
+    const float one_minus_b2 = 1.0f - beta2;
 
-    float m = beta1 * exp_avg[tid] + (1.0f - beta1) * g;
-    float v = beta2 * exp_avg_sq[tid] + (1.0f - beta2) * g * g;
-    exp_avg[tid] = m;
-    exp_avg_sq[tid] = v;
+    // Distribute active rows across the 8 warps (32 lanes/warp -> coalesced along D).
+    const int warp_id = threadIdx.x >> 5;
+    const int lane_id = threadIdx.x & 31;
+    const int num_warps = ADAM_THREADS >> 5;
 
-    float denom = sqrtf(v) * inv_bc2_sqrt + eps;
-    param[tid] -= step_size * (m / denom);
+    int active_idx = 0;
+    while (mask != 0u) {
+        const int bit = __ffs(mask) - 1;
+        mask &= (mask - 1u);
+        if ((active_idx % num_warps) == warp_id) {
+            const int64_t row = row_base + bit;
+            const int64_t base = row * D;
+            for (int64_t c = lane_id; c < D; c += 32) {
+                const int64_t idx = base + c;
+                const float g = grad[idx];
+                if (!isfinite(g)) continue;
+
+                float m = beta1 * exp_avg[idx] + one_minus_b1 * g;
+                float v = beta2 * exp_avg_sq[idx] + one_minus_b2 * g * g;
+                exp_avg[idx] = m;
+                exp_avg_sq[idx] = v;
+
+                float denom = sqrtf(v) * inv_bc2_sqrt + eps;
+                param[idx] -= step_size * (m / denom);
+            }
+        }
+        ++active_idx;
+    }
 }
 
 } // namespace
@@ -79,9 +114,10 @@ void SparseAdamStepCUDA(
     const float step_size = static_cast<float>(static_cast<double>(lr) / bc1);
     const float inv_bc2_sqrt = static_cast<float>(1.0 / std::sqrt(bc2));
 
-    const int blocks = static_cast<int>((total + ADAM_THREADS - 1) / ADAM_THREADS);
-    sparseAdamStepKernel<<<blocks, ADAM_THREADS>>>(
-        total, D,
+    const int blocks = static_cast<int>((N + ROWS_PER_BLOCK - 1) / ROWS_PER_BLOCK);
+    auto stream = at::cuda::getCurrentCUDAStream();
+    sparseAdamStepKernel<<<blocks, ADAM_THREADS, 0, stream>>>(
+        N, D,
         param.data_ptr<float>(),
         grad.data_ptr<float>(),
         exp_avg.data_ptr<float>(),

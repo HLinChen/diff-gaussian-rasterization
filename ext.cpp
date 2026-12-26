@@ -28,4 +28,6 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
   m.def("fused_bilateral_ncc_forward", &FusedBilateralNCCForwardCUDA);
   m.def("fused_bilateral_ncc_backward", &FusedBilateralNCCBackwardCUDA);
   m.def("sparse_adam_step", &SparseAdamStepCUDA);
+  m.def("fused_ssim_forward", &FusedSSIMForwardCUDA);
+  m.def("fused_ssim_backward", &FusedSSIMBackwardCUDA);
 }

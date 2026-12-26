@@ -223,6 +223,22 @@ void SparseAdamStepCUDA(
 	const float beta2,
 	const float eps);
 
+std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor>
+FusedSSIMForwardCUDA(
+	const torch::Tensor& img1,
+	const torch::Tensor& img2,
+	const float C1,
+	const float C2,
+	const bool need_grad);
+
+torch::Tensor FusedSSIMBackwardCUDA(
+	const torch::Tensor& img1,
+	const torch::Tensor& img2,
+	const torch::Tensor& dL_dmap,
+	const torch::Tensor& dm_dmu1,
+	const torch::Tensor& dm_dm11,
+	const torch::Tensor& dm_dm12);
+
 // Forward-only GGGS transmittance point query for Marching Tetrahedra.
 // Returns (num_rendered, transmittance [PN] float32, inside [PN] bool).
 // NOTE: no kernel_size argument - the CUDA path hardcodes 0.0f.

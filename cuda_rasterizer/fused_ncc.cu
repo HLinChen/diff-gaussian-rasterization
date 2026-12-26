@@ -1,11 +1,21 @@
 #include <torch/extension.h>
+#include <ATen/cuda/CUDAContext.h>
 #include <cuda_runtime.h>
 #include <cmath>
 
 namespace {
 
 constexpr int NCC_THREADS = 256;
+constexpr int WARPS_PER_BLOCK = NCC_THREADS / 32; // 8 patches per block
 constexpr int MAX_PATCH_P = 64;
+
+__device__ __forceinline__ float warpSum(float v)
+{
+    #pragma unroll
+    for (int offset = 16; offset > 0; offset >>= 1)
+        v += __shfl_down_sync(0xffffffffu, v, offset);
+    return __shfl_sync(0xffffffffu, v, 0);
+}
 
 __device__ __forceinline__ float sampleBilinearGray(
     const float* __restrict__ img, int H, int W, float u, float v)
@@ -22,6 +32,7 @@ __device__ __forceinline__ float sampleBilinearGray(
     float fy = iy - static_cast<float>(y0);
 
     float v00 = img[y0 * W + x0];
+    if (fx == 0.0f && fy == 0.0f) return v00; // exact integer-center fast path (mv_ncc_step == 1.0)
     float v01 = img[y0 * W + x1];
     float v10 = img[y1 * W + x0];
     float v11 = img[y1 * W + x1];
@@ -58,90 +69,42 @@ __device__ __forceinline__ void sampleBilinearGrayWithGrad(
     dv = in_y ? ((1.0f - fx) * (v10 - v00) + fx * (v11 - v01)) : 0.0f;
 }
 
-__device__ __forceinline__ void computeHomography(
-    const float* __restrict__ K_nei,     // [9]
-    const float* __restrict__ K_ref_inv, // [9]
-    const float* __restrict__ R_rel,     // [9]
-    const float* __restrict__ t_rel,     // [3]
+__device__ __forceinline__ void computeHomographyFast(
+    const float* __restrict__ s_Hinf,    // [9] = K_nei @ R_rel @ K_ref_inv
+    const float* __restrict__ s_epi,     // [3] = K_nei @ t_rel
+    const float* __restrict__ s_Kr_inv,  // [9]
     float nx, float ny, float nz, float d_plane, float eps,
     float H[9])
 {
-    float d_safe = (fabsf(d_plane) > eps) ? d_plane : eps;
-    float inv_d = 1.0f / d_safe;
+    const float d_safe = (fabsf(d_plane) > eps) ? d_plane : eps;
+    const float inv_d = 1.0f / d_safe;
+    // nk = (n^T @ K_ref_inv) / d_safe
+    const float nk0 = (nx * s_Kr_inv[0] + ny * s_Kr_inv[3] + nz * s_Kr_inv[6]) * inv_d;
+    const float nk1 = (nx * s_Kr_inv[1] + ny * s_Kr_inv[4] + nz * s_Kr_inv[7]) * inv_d;
+    const float nk2 = (nx * s_Kr_inv[2] + ny * s_Kr_inv[5] + nz * s_Kr_inv[8]) * inv_d;
 
-    // A = R_rel + (t_rel * n^T) / d_safe
-    float A[9];
-    A[0] = R_rel[0] + t_rel[0] * nx * inv_d;
-    A[1] = R_rel[1] + t_rel[0] * ny * inv_d;
-    A[2] = R_rel[2] + t_rel[0] * nz * inv_d;
-    A[3] = R_rel[3] + t_rel[1] * nx * inv_d;
-    A[4] = R_rel[4] + t_rel[1] * ny * inv_d;
-    A[5] = R_rel[5] + t_rel[1] * nz * inv_d;
-    A[6] = R_rel[6] + t_rel[2] * nx * inv_d;
-    A[7] = R_rel[7] + t_rel[2] * ny * inv_d;
-    A[8] = R_rel[8] + t_rel[2] * nz * inv_d;
-
-    // T = K_nei @ A
-    float T[9];
-    #pragma unroll
-    for (int r = 0; r < 3; ++r) {
-        #pragma unroll
-        for (int c = 0; c < 3; ++c) {
-            T[r * 3 + c] = K_nei[r * 3 + 0] * A[0 * 3 + c]
-                         + K_nei[r * 3 + 1] * A[1 * 3 + c]
-                         + K_nei[r * 3 + 2] * A[2 * 3 + c];
-        }
-    }
-    // H = T @ K_ref_inv
-    #pragma unroll
-    for (int r = 0; r < 3; ++r) {
-        #pragma unroll
-        for (int c = 0; c < 3; ++c) {
-            H[r * 3 + c] = T[r * 3 + 0] * K_ref_inv[0 * 3 + c]
-                         + T[r * 3 + 1] * K_ref_inv[1 * 3 + c]
-                         + T[r * 3 + 2] * K_ref_inv[2 * 3 + c];
-        }
-    }
+    H[0] = s_Hinf[0] + s_epi[0] * nk0;
+    H[1] = s_Hinf[1] + s_epi[0] * nk1;
+    H[2] = s_Hinf[2] + s_epi[0] * nk2;
+    H[3] = s_Hinf[3] + s_epi[1] * nk0;
+    H[4] = s_Hinf[4] + s_epi[1] * nk1;
+    H[5] = s_Hinf[5] + s_epi[1] * nk2;
+    H[6] = s_Hinf[6] + s_epi[2] * nk0;
+    H[7] = s_Hinf[7] + s_epi[2] * nk1;
+    H[8] = s_Hinf[8] + s_epi[2] * nk2;
 }
 
-template<int TP>
-__global__ void fusedBilateralNCCForwardKernel(
-    const int Ns,
-    const int P_in,
-    const int center_idx,
-    const int H_r, const int W_r,
-    const int H_n, const int W_n,
-    const float* __restrict__ gray_ref,   // [H_r, W_r]
-    const float* __restrict__ gray_nei,   // [H_n, W_n]
-    const float* __restrict__ uv_ref,     // [Ns, 2]
-    const float* __restrict__ offsets,    // [P, 2]
-    const float* __restrict__ K_ref_inv,  // [9]
-    const float* __restrict__ K_nei,      // [9]
-    const float* __restrict__ R_rel,      // [9]
-    const float* __restrict__ t_rel,      // [3]
-    const float* __restrict__ n_cam_ref,  // [Ns, 3]
-    const float* __restrict__ d_plane,    // [Ns]
-    const float* __restrict__ w_geo,      // [Ns]
-    const bool* __restrict__ geo_ok,      // [Ns]
-    const bool bilateral,
-    const float sigma_color,
-    const float ncc_min_corr,
-    const float ncc_min_var,
-    const bool ncc_square,
-    const float eps,
-    float* __restrict__ out_resid,        // [Ns]
-    uint8_t* __restrict__ out_valid)      // [Ns]
+__device__ __forceinline__ void initSharedCamera(
+    const int tid, const int P,
+    const float* __restrict__ offsets,
+    const float* __restrict__ K_ref_inv,
+    const float* __restrict__ K_nei,
+    const float* __restrict__ R_rel,
+    const float* __restrict__ t_rel,
+    float* s_off_u, float* s_off_v,
+    float* s_Kr_inv, float* s_Kn, float* s_R, float* s_t,
+    float* s_Hinf, float* s_epi)
 {
-    const int P = (TP > 0) ? TP : P_in;
-    constexpr int ARR_P = (TP > 0) ? TP : MAX_PATCH_P;
-    __shared__ float s_off_u[MAX_PATCH_P];
-    __shared__ float s_off_v[MAX_PATCH_P];
-    __shared__ float s_Kr_inv[9];
-    __shared__ float s_Kn[9];
-    __shared__ float s_R[9];
-    __shared__ float s_t[3];
-
-    const int tid = threadIdx.x;
     if (tid < P) {
         s_off_u[tid] = offsets[2 * tid + 0];
         s_off_v[tid] = offsets[2 * tid + 1];
@@ -156,12 +119,74 @@ __global__ void fusedBilateralNCCForwardKernel(
     }
     __syncthreads();
 
-    const int idx = blockIdx.x * blockDim.x + tid;
+    if (tid < 9) {
+        const int r = tid / 3;
+        const int c = tid % 3;
+        float kr0 = s_Kn[r * 3 + 0] * s_R[0] + s_Kn[r * 3 + 1] * s_R[3] + s_Kn[r * 3 + 2] * s_R[6];
+        float kr1 = s_Kn[r * 3 + 0] * s_R[1] + s_Kn[r * 3 + 1] * s_R[4] + s_Kn[r * 3 + 2] * s_R[7];
+        float kr2 = s_Kn[r * 3 + 0] * s_R[2] + s_Kn[r * 3 + 1] * s_R[5] + s_Kn[r * 3 + 2] * s_R[8];
+        s_Hinf[tid] = kr0 * s_Kr_inv[0 * 3 + c] + kr1 * s_Kr_inv[1 * 3 + c] + kr2 * s_Kr_inv[2 * 3 + c];
+    }
+    if (tid < 3) {
+        s_epi[tid] = s_Kn[tid * 3 + 0] * s_t[0] + s_Kn[tid * 3 + 1] * s_t[1] + s_Kn[tid * 3 + 2] * s_t[2];
+    }
+    __syncthreads();
+}
+
+// 1-warp-per-patch forward kernel: each lane handles <= 2 taps (P <= 64) purely in registers,
+// eliminating local-memory spills and coalescing image fetches within each patch window.
+template<int TP>
+__global__ void fusedBilateralNCCForwardKernel(
+    const int Ns,
+    const int P_in,
+    const int center_idx,
+    const int H_r, const int W_r,
+    const int H_n, const int W_n,
+    const float* __restrict__ gray_ref,
+    const float* __restrict__ gray_nei,
+    const float* __restrict__ uv_ref,
+    const float* __restrict__ offsets,
+    const float* __restrict__ K_ref_inv,
+    const float* __restrict__ K_nei,
+    const float* __restrict__ R_rel,
+    const float* __restrict__ t_rel,
+    const float* __restrict__ n_cam_ref,
+    const float* __restrict__ d_plane,
+    const float* __restrict__ w_geo,
+    const bool* __restrict__ geo_ok,
+    const bool bilateral,
+    const float sigma_color,
+    const float ncc_min_corr,
+    const float ncc_min_var,
+    const bool ncc_square,
+    const float eps,
+    float* __restrict__ out_resid,
+    uint8_t* __restrict__ out_valid)
+{
+    const int P = (TP > 0) ? TP : P_in;
+    __shared__ float s_off_u[MAX_PATCH_P];
+    __shared__ float s_off_v[MAX_PATCH_P];
+    __shared__ float s_Kr_inv[9];
+    __shared__ float s_Kn[9];
+    __shared__ float s_R[9];
+    __shared__ float s_t[3];
+    __shared__ float s_Hinf[9];
+    __shared__ float s_epi[3];
+
+    const int tid = threadIdx.x;
+    initSharedCamera(tid, P, offsets, K_ref_inv, K_nei, R_rel, t_rel,
+                     s_off_u, s_off_v, s_Kr_inv, s_Kn, s_R, s_t, s_Hinf, s_epi);
+
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int idx = blockIdx.x * WARPS_PER_BLOCK + warp_id;
     if (idx >= Ns) return;
 
     if (!geo_ok[idx]) {
-        out_resid[idx] = 0.0f;
-        out_valid[idx] = 0;
+        if (lane == 0) {
+            out_resid[idx] = 0.0f;
+            out_valid[idx] = 0;
+        }
         return;
     }
 
@@ -173,114 +198,135 @@ __global__ void fusedBilateralNCCForwardKernel(
     const float dp = d_plane[idx];
 
     float H[9];
-    computeHomography(s_Kn, s_Kr_inv, s_R, s_t, nx, ny, nz, dp, eps, H);
+    computeHomographyFast(s_Hinf, s_epi, s_Kr_inv, nx, ny, nz, dp, eps, H);
 
-    float ref_vals[ARR_P];
-    float nei_vals[ARR_P];
-
+    float rv[2] = {0.0f, 0.0f};
+    float nv[2] = {0.0f, 0.0f};
     bool ok = true;
-    for (int p = 0; p < P; ++p) {
-        float ur = u0 + s_off_u[p];
-        float vr = v0 + s_off_v[p];
-        if (ur < 0.5f || ur > static_cast<float>(W_r) - 0.5f ||
-            vr < 0.5f || vr > static_cast<float>(H_r) - 0.5f) {
-            ok = false;
-            break;
+
+    #pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const int p = lane + k * 32;
+        if (p < P) {
+            const float ur = u0 + s_off_u[p];
+            const float vr = v0 + s_off_v[p];
+            if (ur < 0.5f || ur > static_cast<float>(W_r) - 0.5f ||
+                vr < 0.5f || vr > static_cast<float>(H_r) - 0.5f) {
+                ok = false;
+            } else {
+                const float qx = H[0] * ur + H[1] * vr + H[2];
+                const float qy = H[3] * ur + H[4] * vr + H[5];
+                const float qz = H[6] * ur + H[7] * vr + H[8];
+                if (fabsf(qz) <= eps) {
+                    ok = false;
+                } else {
+                    const float inv_qz = 1.0f / qz;
+                    const float un = qx * inv_qz;
+                    const float vn = qy * inv_qz;
+                    if (un < 0.5f || un > static_cast<float>(W_n) - 0.5f ||
+                        vn < 0.5f || vn > static_cast<float>(H_n) - 0.5f) {
+                        ok = false;
+                    } else {
+                        rv[k] = sampleBilinearGray(gray_ref, H_r, W_r, ur, vr);
+                        nv[k] = sampleBilinearGray(gray_nei, H_n, W_n, un, vn);
+                        if (!isfinite(nv[k])) ok = false;
+                    }
+                }
+            }
         }
-        float qx = H[0] * ur + H[1] * vr + H[2];
-        float qy = H[3] * ur + H[4] * vr + H[5];
-        float qz = H[6] * ur + H[7] * vr + H[8];
-        if (fabsf(qz) <= eps) {
-            ok = false;
-            break;
-        }
-        float un = qx / qz;
-        float vn = qy / qz;
-        if (un < 0.5f || un > static_cast<float>(W_n) - 0.5f ||
-            vn < 0.5f || vn > static_cast<float>(H_n) - 0.5f) {
-            ok = false;
-            break;
-        }
-        float rv = sampleBilinearGray(gray_ref, H_r, W_r, ur, vr);
-        float nv = sampleBilinearGray(gray_nei, H_n, W_n, un, vn);
-        if (!isfinite(nv)) {
-            ok = false;
-            break;
-        }
-        ref_vals[p] = rv;
-        nei_vals[p] = nv;
     }
 
-    if (!ok) {
-        out_resid[idx] = 0.0f;
-        out_valid[idx] = 0;
-        return;
-    }
-
-    // Bilateral weights (from detached reference grayscale)
-    float w_arr[ARR_P];
-    float w_sum = 0.0f;
-    const bool use_bilat = bilateral && (sigma_color > 0.0f);
-    const float inv_2sig2 = use_bilat ? (1.0f / (2.0f * sigma_color * sigma_color + 1e-12f)) : 0.0f;
-    const float ref_c = ref_vals[center_idx];
-    for (int p = 0; p < P; ++p) {
-        float wp = 1.0f;
-        if (use_bilat) {
-            float diff = ref_vals[p] - ref_c;
-            wp = expf(-diff * diff * inv_2sig2);
-        }
-        w_arr[p] = wp;
-        w_sum += wp;
-    }
-    const float inv_wsum = (w_sum > eps) ? (1.0f / w_sum) : (1.0f / static_cast<float>(P));
-    const bool fallback_unif = (w_sum <= eps);
-
-    float mean_a = 0.0f, mean_b = 0.0f;
-    for (int p = 0; p < P; ++p) {
-        float wn = fallback_unif ? inv_wsum : (w_arr[p] * inv_wsum);
-        w_arr[p] = wn;
-        mean_a += wn * ref_vals[p];
-        mean_b += wn * nei_vals[p];
-    }
-
-    float var_a = 0.0f, var_b = 0.0f, cov = 0.0f;
-    for (int p = 0; p < P; ++p) {
-        float da = ref_vals[p] - mean_a;
-        float db = nei_vals[p] - mean_b;
-        float wn = w_arr[p];
-        var_a += wn * da * da;
-        var_b += wn * db * db;
-        cov += wn * da * db;
-    }
-
-    float prod = var_a * var_b;
-    float corr = 0.0f;
-    if (prod > eps * eps) {
-        corr = cov / sqrtf(prod);
-        corr = fminf(fmaxf(corr, -1.0f), 1.0f);
-    }
-
-    if (ncc_min_corr > 0.0f || ncc_min_var > 0.0f) {
-        float cg = ncc_square ? fabsf(corr) : corr;
-        if (!(cg > ncc_min_corr && var_a > ncc_min_var && var_b > ncc_min_var)) {
+    if (!__all_sync(0xffffffffu, ok)) {
+        if (lane == 0) {
             out_resid[idx] = 0.0f;
             out_valid[idx] = 0;
-            return;
+        }
+        return;
+    }
+
+    const float ref_c_src = (center_idx < 32) ? rv[0] : rv[1];
+    const float ref_c = __shfl_sync(0xffffffffu, ref_c_src, center_idx & 31);
+
+    const bool use_bilat = bilateral && (sigma_color > 0.0f);
+    const float inv_2sig2 = use_bilat ? (1.0f / (2.0f * sigma_color * sigma_color + 1e-12f)) : 0.0f;
+
+    float w_loc[2] = {0.0f, 0.0f};
+    float w_sum_loc = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const int p = lane + k * 32;
+        if (p < P) {
+            float wp = 1.0f;
+            if (use_bilat) {
+                float diff = rv[k] - ref_c;
+                wp = expf(-diff * diff * inv_2sig2);
+            }
+            w_loc[k] = wp;
+            w_sum_loc += wp;
         }
     }
 
-    float resid_val = ncc_square
-        ? (w_geo[idx] * fminf(fmaxf(1.0f - corr * corr, 0.0f), 1.0f))
-        : (w_geo[idx] * (1.0f - corr));
-    if (!isfinite(resid_val)) {
-        out_resid[idx] = 0.0f;
-        out_valid[idx] = 0;
-        return;
+    const float w_sum = warpSum(w_sum_loc);
+    const bool fallback_unif = (w_sum <= eps);
+    const float inv_wsum = fallback_unif ? (1.0f / static_cast<float>(P)) : (1.0f / w_sum);
+
+    float ma_loc = 0.0f, mb_loc = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const int p = lane + k * 32;
+        if (p < P) {
+            float wn = fallback_unif ? inv_wsum : (w_loc[k] * inv_wsum);
+            w_loc[k] = wn;
+            ma_loc += wn * rv[k];
+            mb_loc += wn * nv[k];
+        }
     }
-    out_resid[idx] = resid_val;
-    out_valid[idx] = 1;
+    const float mean_a = warpSum(ma_loc);
+    const float mean_b = warpSum(mb_loc);
+
+    float va_loc = 0.0f, vb_loc = 0.0f, cov_loc = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const int p = lane + k * 32;
+        if (p < P) {
+            const float da = rv[k] - mean_a;
+            const float db = nv[k] - mean_b;
+            const float wn = w_loc[k];
+            va_loc += wn * da * da;
+            vb_loc += wn * db * db;
+            cov_loc += wn * da * db;
+        }
+    }
+    const float var_a = warpSum(va_loc);
+    const float var_b = warpSum(vb_loc);
+    const float cov = warpSum(cov_loc);
+
+    if (lane == 0) {
+        const float prod = var_a * var_b;
+        float corr = 0.0f;
+        if (prod > eps * eps) {
+            corr = cov / sqrtf(prod);
+            corr = fminf(fmaxf(corr, -1.0f), 1.0f);
+        }
+        bool valid = isfinite(corr) && (prod > eps * eps);
+        if (ncc_min_var > 0.0f) {
+            valid = valid && (var_a > ncc_min_var) && (var_b > ncc_min_var);
+        }
+        if (ncc_min_corr > 0.0f) {
+            valid = valid && (ncc_square ? (fabsf(corr) > ncc_min_corr) : (corr > ncc_min_corr));
+        }
+        if (valid) {
+            float resid = ncc_square ? fminf(fmaxf(1.0f - corr * corr, 0.0f), 1.0f) : (1.0f - corr);
+            out_resid[idx] = w_geo[idx] * resid;
+            out_valid[idx] = 1;
+        } else {
+            out_resid[idx] = 0.0f;
+            out_valid[idx] = 0;
+        }
+    }
 }
 
+// 1-warp-per-patch backward kernel: 0 local-memory stack spills, full coalesced patch sampling.
 template<int TP>
 __global__ void fusedBilateralNCCBackwardKernel(
     const int Ns,
@@ -300,57 +346,36 @@ __global__ void fusedBilateralNCCBackwardKernel(
     const float* __restrict__ d_plane,
     const float* __restrict__ w_geo,
     const uint8_t* __restrict__ valid_mask,
-    const float* __restrict__ dL_dresid,  // [Ns]
+    const float* __restrict__ dL_dresid,
     const bool bilateral,
     const float sigma_color,
     const bool ncc_square,
     const float eps,
-    float* __restrict__ dL_dn_cam_ref,    // [Ns, 3]
-    float* __restrict__ dL_dd_plane)      // [Ns]
+    float* __restrict__ dL_dn_cam_ref,
+    float* __restrict__ dL_dd_plane)
 {
     const int P = (TP > 0) ? TP : P_in;
-    constexpr int ARR_P = (TP > 0) ? TP : MAX_PATCH_P;
     __shared__ float s_off_u[MAX_PATCH_P];
     __shared__ float s_off_v[MAX_PATCH_P];
     __shared__ float s_Kr_inv[9];
     __shared__ float s_Kn[9];
     __shared__ float s_R[9];
     __shared__ float s_t[3];
+    __shared__ float s_Hinf[9];
+    __shared__ float s_epi[3];
 
     const int tid = threadIdx.x;
-    if (tid < P) {
-        s_off_u[tid] = offsets[2 * tid + 0];
-        s_off_v[tid] = offsets[2 * tid + 1];
-    }
-    if (tid < 9) {
-        s_Kr_inv[tid] = K_ref_inv[tid];
-        s_Kn[tid] = K_nei[tid];
-        s_R[tid] = R_rel[tid];
-    }
-    if (tid < 3) {
-        s_t[tid] = t_rel[tid];
-    }
-    __syncthreads();
+    initSharedCamera(tid, P, offsets, K_ref_inv, K_nei, R_rel, t_rel,
+                     s_off_u, s_off_v, s_Kr_inv, s_Kn, s_R, s_t, s_Hinf, s_epi);
 
-    const int idx = blockIdx.x * blockDim.x + tid;
+    const int warp_id = tid >> 5;
+    const int lane = tid & 31;
+    const int idx = blockIdx.x * WARPS_PER_BLOCK + warp_id;
     if (idx >= Ns) return;
 
-    if (valid_mask[idx] == 0) {
-        dL_dn_cam_ref[3 * idx + 0] = 0.0f;
-        dL_dn_cam_ref[3 * idx + 1] = 0.0f;
-        dL_dn_cam_ref[3 * idx + 2] = 0.0f;
-        dL_dd_plane[idx] = 0.0f;
-        return;
-    }
-
+    if (!valid_mask[idx]) return;
     const float g_out = dL_dresid[idx];
-    if (g_out == 0.0f || !isfinite(g_out)) {
-        dL_dn_cam_ref[3 * idx + 0] = 0.0f;
-        dL_dn_cam_ref[3 * idx + 1] = 0.0f;
-        dL_dn_cam_ref[3 * idx + 2] = 0.0f;
-        dL_dd_plane[idx] = 0.0f;
-        return;
-    }
+    if (g_out == 0.0f) return;
 
     const float u0 = uv_ref[2 * idx + 0];
     const float v0 = uv_ref[2 * idx + 1];
@@ -360,74 +385,103 @@ __global__ void fusedBilateralNCCBackwardKernel(
     const float dp = d_plane[idx];
 
     float H[9];
-    computeHomography(s_Kn, s_Kr_inv, s_R, s_t, nx, ny, nz, dp, eps, H);
+    computeHomographyFast(s_Hinf, s_epi, s_Kr_inv, nx, ny, nz, dp, eps, H);
 
-    // Recompute qz/un/vn in the second pass instead of storing 3 extra arrays (-768 B/thread).
-    float ref_vals[ARR_P];
-    float nei_vals[ARR_P];
-    float dI_du[ARR_P];
-    float dI_dv[ARR_P];
+    float rv[2] = {0.0f, 0.0f};
+    float nv[2] = {0.0f, 0.0f};
+    float du[2] = {0.0f, 0.0f};
+    float dv[2] = {0.0f, 0.0f};
+    float ur_a[2] = {0.0f, 0.0f};
+    float vr_a[2] = {0.0f, 0.0f};
+    float un_a[2] = {0.0f, 0.0f};
+    float vn_a[2] = {0.0f, 0.0f};
+    float inv_qz_a[2] = {0.0f, 0.0f};
 
-    for (int p = 0; p < P; ++p) {
-        float ur = u0 + s_off_u[p];
-        float vr = v0 + s_off_v[p];
-        float qx = H[0] * ur + H[1] * vr + H[2];
-        float qy = H[3] * ur + H[4] * vr + H[5];
-        float qz = H[6] * ur + H[7] * vr + H[8];
-        float inv_qz = 1.0f / qz;
-        float un = qx / qz;
-        float vn = qy / qz;
-        ref_vals[p] = sampleBilinearGray(gray_ref, H_r, W_r, ur, vr);
-        sampleBilinearGrayWithGrad(gray_nei, H_n, W_n, un, vn, nei_vals[p], dI_du[p], dI_dv[p]);
+    #pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const int p = lane + k * 32;
+        if (p < P) {
+            const float ur = u0 + s_off_u[p];
+            const float vr = v0 + s_off_v[p];
+            const float qx = H[0] * ur + H[1] * vr + H[2];
+            const float qy = H[3] * ur + H[4] * vr + H[5];
+            const float qz = H[6] * ur + H[7] * vr + H[8];
+            const float inv_qz = 1.0f / qz;
+            const float un = qx * inv_qz;
+            const float vn = qy * inv_qz;
+            ur_a[k] = ur;
+            vr_a[k] = vr;
+            un_a[k] = un;
+            vn_a[k] = vn;
+            inv_qz_a[k] = inv_qz;
+            rv[k] = sampleBilinearGray(gray_ref, H_r, W_r, ur, vr);
+            sampleBilinearGrayWithGrad(gray_nei, H_n, W_n, un, vn, nv[k], du[k], dv[k]);
+        }
     }
 
-    float w_arr[ARR_P];
-    float w_sum = 0.0f;
+    const float ref_c_src = (center_idx < 32) ? rv[0] : rv[1];
+    const float ref_c = __shfl_sync(0xffffffffu, ref_c_src, center_idx & 31);
+
     const bool use_bilat = bilateral && (sigma_color > 0.0f);
     const float inv_2sig2 = use_bilat ? (1.0f / (2.0f * sigma_color * sigma_color + 1e-12f)) : 0.0f;
-    const float ref_c = ref_vals[center_idx];
-    for (int p = 0; p < P; ++p) {
-        float wp = 1.0f;
-        if (use_bilat) {
-            float diff = ref_vals[p] - ref_c;
-            wp = expf(-diff * diff * inv_2sig2);
+
+    float w_loc[2] = {0.0f, 0.0f};
+    float w_sum_loc = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const int p = lane + k * 32;
+        if (p < P) {
+            float wp = 1.0f;
+            if (use_bilat) {
+                float diff = rv[k] - ref_c;
+                wp = expf(-diff * diff * inv_2sig2);
+            }
+            w_loc[k] = wp;
+            w_sum_loc += wp;
         }
-        w_arr[p] = wp;
-        w_sum += wp;
     }
-    const float inv_wsum = (w_sum > eps) ? (1.0f / w_sum) : (1.0f / static_cast<float>(P));
+
+    const float w_sum = warpSum(w_sum_loc);
     const bool fallback_unif = (w_sum <= eps);
+    const float inv_wsum = fallback_unif ? (1.0f / static_cast<float>(P)) : (1.0f / w_sum);
 
-    float mean_a = 0.0f, mean_b = 0.0f;
-    for (int p = 0; p < P; ++p) {
-        float wn = fallback_unif ? inv_wsum : (w_arr[p] * inv_wsum);
-        w_arr[p] = wn;
-        mean_a += wn * ref_vals[p];
-        mean_b += wn * nei_vals[p];
+    float ma_loc = 0.0f, mb_loc = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const int p = lane + k * 32;
+        if (p < P) {
+            float wn = fallback_unif ? inv_wsum : (w_loc[k] * inv_wsum);
+            w_loc[k] = wn;
+            ma_loc += wn * rv[k];
+            mb_loc += wn * nv[k];
+        }
     }
+    const float mean_a = warpSum(ma_loc);
+    const float mean_b = warpSum(mb_loc);
 
-    float var_a = 0.0f, var_b = 0.0f, cov = 0.0f;
-    for (int p = 0; p < P; ++p) {
-        float da = ref_vals[p] - mean_a;
-        float db = nei_vals[p] - mean_b;
-        float wn = w_arr[p];
-        var_a += wn * da * da;
-        var_b += wn * db * db;
-        cov += wn * da * db;
+    float va_loc = 0.0f, vb_loc = 0.0f, cov_loc = 0.0f;
+    #pragma unroll
+    for (int k = 0; k < 2; ++k) {
+        const int p = lane + k * 32;
+        if (p < P) {
+            const float da = rv[k] - mean_a;
+            const float db = nv[k] - mean_b;
+            const float wn = w_loc[k];
+            va_loc += wn * da * da;
+            vb_loc += wn * db * db;
+            cov_loc += wn * da * db;
+        }
     }
+    const float var_a = warpSum(va_loc);
+    const float var_b = warpSum(vb_loc);
+    const float cov = warpSum(cov_loc);
 
-    float prod = var_a * var_b;
-    if (prod <= eps * eps) {
-        dL_dn_cam_ref[3 * idx + 0] = 0.0f;
-        dL_dn_cam_ref[3 * idx + 1] = 0.0f;
-        dL_dn_cam_ref[3 * idx + 2] = 0.0f;
-        dL_dd_plane[idx] = 0.0f;
-        return;
-    }
-    float denom = sqrtf(prod);
-    float corr_raw = cov / denom;
-    bool clamped = (corr_raw < -1.0f) || (corr_raw > 1.0f);
-    float corr = fminf(fmaxf(corr_raw, -1.0f), 1.0f);
+    const float prod = var_a * var_b;
+    if (!(prod > eps * eps) || !(var_b > eps)) return;
+    const float denom = sqrtf(prod);
+    const float corr_raw = cov / denom;
+    const bool clamped = (corr_raw <= -1.0f) || (corr_raw >= 1.0f);
+    const float corr = fminf(fmaxf(corr_raw, -1.0f), 1.0f);
 
     float dL_dcorr = 0.0f;
     if (!clamped) {
@@ -440,75 +494,76 @@ __global__ void fusedBilateralNCCBackwardKernel(
             dL_dcorr = g_out * w_geo[idx] * (-1.0f);
         }
     }
+    if (dL_dcorr == 0.0f) return;
 
-    // d(corr)/d(b_p) = w_p * (da_p - (cov / var_b) * db_p) / sqrt(var_a * var_b)
-    // (Notice mean_b derivative cancels identically because sum_p w_p * da_p = 0 and sum_p w_p * db_p = 0!)
     const float inv_denom = 1.0f / denom;
     const float cov_over_varb = cov / var_b;
 
-    // Accumulate dL/dH [3x3]
-    float dH[9] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
-    for (int p = 0; p < P; ++p) {
-        float da = ref_vals[p] - mean_a;
-        float db = nei_vals[p] - mean_b;
-        float dL_db = dL_dcorr * w_arr[p] * (da - cov_over_varb * db) * inv_denom;
-        float dL_dun = dL_db * dI_du[p];
-        float dL_dvn = dL_db * dI_dv[p];
-
-        float ur = u0 + s_off_u[p];
-        float vr = v0 + s_off_v[p];
-        float qx = H[0] * ur + H[1] * vr + H[2];
-        float qy = H[3] * ur + H[4] * vr + H[5];
-        float qz = H[6] * ur + H[7] * vr + H[8];
-        float inv_qz = 1.0f / qz;
-        float un = qx / qz;
-        float vn = qy / qz;
-
-        float dL_dqx = dL_dun * inv_qz;
-        float dL_dqy = dL_dvn * inv_qz;
-        float dL_dqz = -(dL_dun * un + dL_dvn * vn) * inv_qz;
-
-        dH[0] += dL_dqx * ur; dH[1] += dL_dqx * vr; dH[2] += dL_dqx;
-        dH[3] += dL_dqy * ur; dH[4] += dL_dqy * vr; dH[5] += dL_dqy;
-        dH[6] += dL_dqz * ur; dH[7] += dL_dqz * vr; dH[8] += dL_dqz;
-    }
-
-    // H = K_nei @ A @ K_ref_inv  =>  dA = K_nei^T @ dH @ K_ref_inv^T
-    float M_tmp[9];
+    float dH_loc[9] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     #pragma unroll
-    for (int r = 0; r < 3; ++r) {
-        #pragma unroll
-        for (int c = 0; c < 3; ++c) {
-            M_tmp[r * 3 + c] = s_Kn[0 * 3 + r] * dH[0 * 3 + c]
-                             + s_Kn[1 * 3 + r] * dH[1 * 3 + c]
-                             + s_Kn[2 * 3 + r] * dH[2 * 3 + c];
-        }
-    }
-    float dA[9];
-    #pragma unroll
-    for (int r = 0; r < 3; ++r) {
-        #pragma unroll
-        for (int c = 0; c < 3; ++c) {
-            dA[r * 3 + c] = M_tmp[r * 3 + 0] * s_Kr_inv[c * 3 + 0]
-                          + M_tmp[r * 3 + 1] * s_Kr_inv[c * 3 + 1]
-                          + M_tmp[r * 3 + 2] * s_Kr_inv[c * 3 + 2];
+    for (int k = 0; k < 2; ++k) {
+        const int p = lane + k * 32;
+        if (p < P) {
+            const float da = rv[k] - mean_a;
+            const float db = nv[k] - mean_b;
+            const float dL_db = dL_dcorr * w_loc[k] * (da - cov_over_varb * db) * inv_denom;
+            const float dL_dun = dL_db * du[k];
+            const float dL_dvn = dL_db * dv[k];
+
+            const float inv_qz = inv_qz_a[k];
+            const float dL_dqx = dL_dun * inv_qz;
+            const float dL_dqy = dL_dvn * inv_qz;
+            const float dL_dqz = -(dL_dun * un_a[k] + dL_dvn * vn_a[k]) * inv_qz;
+
+            const float ur = ur_a[k];
+            const float vr = vr_a[k];
+            dH_loc[0] += dL_dqx * ur; dH_loc[1] += dL_dqx * vr; dH_loc[2] += dL_dqx;
+            dH_loc[3] += dL_dqy * ur; dH_loc[4] += dL_dqy * vr; dH_loc[5] += dL_dqy;
+            dH_loc[6] += dL_dqz * ur; dH_loc[7] += dL_dqz * vr; dH_loc[8] += dL_dqz;
         }
     }
 
-    // A = R_rel + (t_rel * n^T) / d_safe
-    const bool d_ok = fabsf(dp) > eps;
-    const float d_safe = d_ok ? dp : eps;
-    const float inv_d = 1.0f / d_safe;
+    float dH[9];
+    #pragma unroll
+    for (int i = 0; i < 9; ++i) {
+        dH[i] = warpSum(dH_loc[i]);
+    }
 
-    // g_vec[c] = sum_r t_rel[r] * dA[r, c]
-    float g0 = s_t[0] * dA[0] + s_t[1] * dA[3] + s_t[2] * dA[6];
-    float g1 = s_t[0] * dA[1] + s_t[1] * dA[4] + s_t[2] * dA[7];
-    float g2 = s_t[0] * dA[2] + s_t[1] * dA[5] + s_t[2] * dA[8];
+    if (lane == 0) {
+        float M_tmp[9];
+        #pragma unroll
+        for (int r = 0; r < 3; ++r) {
+            #pragma unroll
+            for (int c = 0; c < 3; ++c) {
+                M_tmp[r * 3 + c] = s_Kn[0 * 3 + r] * dH[0 * 3 + c]
+                                 + s_Kn[1 * 3 + r] * dH[1 * 3 + c]
+                                 + s_Kn[2 * 3 + r] * dH[2 * 3 + c];
+            }
+        }
+        float dA[9];
+        #pragma unroll
+        for (int r = 0; r < 3; ++r) {
+            #pragma unroll
+            for (int c = 0; c < 3; ++c) {
+                dA[r * 3 + c] = M_tmp[r * 3 + 0] * s_Kr_inv[c * 3 + 0]
+                              + M_tmp[r * 3 + 1] * s_Kr_inv[c * 3 + 1]
+                              + M_tmp[r * 3 + 2] * s_Kr_inv[c * 3 + 2];
+            }
+        }
 
-    dL_dn_cam_ref[3 * idx + 0] = g0 * inv_d;
-    dL_dn_cam_ref[3 * idx + 1] = g1 * inv_d;
-    dL_dn_cam_ref[3 * idx + 2] = g2 * inv_d;
-    dL_dd_plane[idx] = d_ok ? (-(g0 * nx + g1 * ny + g2 * nz) * inv_d * inv_d) : 0.0f;
+        const bool d_ok = fabsf(dp) > eps;
+        const float d_safe = d_ok ? dp : eps;
+        const float inv_d = 1.0f / d_safe;
+
+        const float g0 = s_t[0] * dA[0] + s_t[1] * dA[3] + s_t[2] * dA[6];
+        const float g1 = s_t[0] * dA[1] + s_t[1] * dA[4] + s_t[2] * dA[7];
+        const float g2 = s_t[0] * dA[2] + s_t[1] * dA[5] + s_t[2] * dA[8];
+
+        dL_dn_cam_ref[3 * idx + 0] = g0 * inv_d;
+        dL_dn_cam_ref[3 * idx + 1] = g1 * inv_d;
+        dL_dn_cam_ref[3 * idx + 2] = g2 * inv_d;
+        dL_dd_plane[idx] = d_ok ? (-(g0 * nx + g1 * ny + g2 * nz) * inv_d * inv_d) : 0.0f;
+    }
 }
 
 } // namespace
@@ -554,13 +609,14 @@ std::tuple<torch::Tensor, torch::Tensor> FusedBilateralNCCForwardCUDA(
     TORCH_CHECK(H_r > 0 && W_r > 0 && H_n > 0 && W_n > 0, "empty image passed to fused_bilateral_ncc");
 
     auto opts_f = uv_ref.options().dtype(torch::kFloat32);
-    auto out_resid = torch::zeros({Ns}, opts_f);
-    auto out_valid = torch::zeros({Ns}, uv_ref.options().dtype(torch::kUInt8));
+    auto out_resid = torch::empty({Ns}, opts_f);
+    auto out_valid = torch::empty({Ns}, uv_ref.options().dtype(torch::kUInt8));
 
     if (Ns > 0) {
-        const int blocks = (Ns + NCC_THREADS - 1) / NCC_THREADS;
+        const int blocks = (Ns + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK;
+        auto stream = at::cuda::getCurrentCUDAStream();
 #define LAUNCH_NCC_FWD(TP_VAL) \
-        fusedBilateralNCCForwardKernel<TP_VAL><<<blocks, NCC_THREADS>>>( \
+        fusedBilateralNCCForwardKernel<TP_VAL><<<blocks, NCC_THREADS, 0, stream>>>( \
             Ns, P, center_idx, H_r, W_r, H_n, W_n, \
             gray_ref.contiguous().data_ptr<float>(), \
             gray_nei.contiguous().data_ptr<float>(), \
@@ -628,9 +684,10 @@ std::tuple<torch::Tensor, torch::Tensor> FusedBilateralNCCBackwardCUDA(
     auto dL_dd = torch::zeros({Ns}, opts_f);
 
     if (Ns > 0) {
-        const int blocks = (Ns + NCC_THREADS - 1) / NCC_THREADS;
+        const int blocks = (Ns + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK;
+        auto stream = at::cuda::getCurrentCUDAStream();
 #define LAUNCH_NCC_BWD(TP_VAL) \
-        fusedBilateralNCCBackwardKernel<TP_VAL><<<blocks, NCC_THREADS>>>( \
+        fusedBilateralNCCBackwardKernel<TP_VAL><<<blocks, NCC_THREADS, 0, stream>>>( \
             Ns, P, center_idx, H_r, W_r, H_n, W_n, \
             gray_ref.contiguous().data_ptr<float>(), \
             gray_nei.contiguous().data_ptr<float>(), \
