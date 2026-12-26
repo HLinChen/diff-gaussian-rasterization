@@ -957,17 +957,18 @@ medianDepthBackwardCUDA(
 				const float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
 				if (power <= 0.0f && power >= -5.542f)
 				{
-					G = FAST_EXP ? __expf(power) : exp(power);
-					const float alpha = min(0.99f, con_o.w * G);
-					if (alpha >= 1.0f / 255.0f)
+					// Bit-exact pre-exp depth rejection: skip exp(power) when neither behind peak nor within 8-sigma.
+					rp = collected_ray_planes[j];
+					const float t_peak = rp.x * d.x + rp.y * d.y + rp.z;
+					const float rsigma = rp.w;
+					const bool behind_peak = (t_med > t_peak);
+					const float t_delta = (t_med - t_peak) * rsigma;
+					const float abs_delta = fabsf(t_delta);
+					if (behind_peak || abs_delta < 8.0f)
 					{
-						rp = collected_ray_planes[j];
-						const float t_peak = rp.x * d.x + rp.y * d.y + rp.z;
-						const float rsigma = rp.w;
-						const bool behind_peak = (t_med > t_peak);
-						const float t_delta = (t_med - t_peak) * rsigma;
-						const float abs_delta = fabsf(t_delta);
-						if (behind_peak || abs_delta < 8.0f)
+						G = FAST_EXP ? __expf(power) : exp(power);
+						const float alpha = min(0.99f, con_o.w * G);
+						if (alpha >= 1.0f / 255.0f)
 						{
 							hit = true;
 							in_gauss = (rsigma > 0.0f) && (abs_delta < 8.0f);
@@ -1264,15 +1265,17 @@ renderCUDA(
 		}
 		block.sync();
 
-		// Skip entire batch for warps whose highest contributing pixel has not yet been reached.
+		// Skip entire batch for warps whose highest contributing pixel has not yet been reached,
+		// and start directly at the first potentially relevant contributor inside partial batches.
 		const int batch_end = min(BLOCK_SIZE, toDo);
 		const int batch_min_contrib = max_c - i * BLOCK_SIZE - batch_end;
 		if (batch_min_contrib >= warp_max_c)
 			continue;
+		const int j_start = max(0, max_c - i * BLOCK_SIZE - warp_max_c);
 
 		// Warp-uniform traversal over current batch so __ballot_sync and
 		// warpReduceSum execute with full-warp masks and zero divergence UB.
-		for (int j = 0; j < batch_end; j++)
+		for (int j = j_start; j < batch_end; j++)
 		{
 			const uint32_t cur_contrib = (uint32_t)(max_c - i * BLOCK_SIZE - j - 1);
 			bool hit = inside && (cur_contrib < (uint32_t)last_contributor);

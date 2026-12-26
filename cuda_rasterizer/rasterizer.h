@@ -174,6 +174,43 @@ namespace CudaRasterizer
 			bool* inside,
 			bool debug = false);
 
+		static int prepareTransmittanceView(
+			std::function<char* (size_t)> geometryBuffer,
+			std::function<char* (size_t)> binningBuffer,
+			std::function<char* (size_t)> tileBuffer,
+			const int P,
+			const int width, int height,
+			const float* means3D,
+			const float* opacities,
+			const float* scales,
+			const float scale_modifier,
+			const float* rotations,
+			const float* cov3D_precomp,
+			const float* viewmatrix,
+			const float* projmatrix,
+			const float tan_fovx, float tan_fovy,
+			const bool prefiltered,
+			bool debug = false);
+
+		static void queryTransmittanceView(
+			char* geom_buffer,
+			char* binning_buffer,
+			char* tile_buffer,
+			std::function<char* (size_t)> pointBuffer,
+			std::function<char* (size_t)> pointBinningBuffer,
+			std::function<char* (size_t)> duplicatedTileBuffer,
+			const int PN, const int P, const int num_rendered,
+			const int width, int height,
+			const float* points3D,
+			const float* viewmatrix,
+			const float* projmatrix,
+			const float tan_fovx, float tan_fovy,
+			const bool prefiltered,
+			float* out_transmittance,
+			bool* inside,
+			const float early_exit_t = 0.0f,
+			bool debug = false);
+
 		static void backward(
 			const int P, int D, int M, int R,
 			const float* background,

@@ -123,7 +123,8 @@ namespace TRANSMITTANCE
 		const float4* conic_opacity,
 		const float4* ray_planes,
 		float* out_transmittance,
-		bool* inside);
+		bool* inside,
+		const float early_exit_t = 0.0f);
 }
 
 #endif

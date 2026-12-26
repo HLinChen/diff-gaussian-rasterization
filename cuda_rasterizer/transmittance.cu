@@ -87,12 +87,15 @@ __global__ void transmittancePreprocessGaussiansCUDA(
 	const float det_inv = 1.f / det;
 	const float3 conic = { cov.z * det_inv, -cov.y * det_inv, cov.x * det_inv };
 
+	const float op_eff = opacities[idx] * coef;
+	if (op_eff < 1.0f / 255.0f)
+		return;
 	const float mid = 0.5f * (cov.x + cov.z);
 	const float lambda1 = mid + sqrtf(fmaxf(0.1f, mid * mid - det));
 	const float lambda2 = mid - sqrtf(fmaxf(0.1f, mid * mid - det));
 	const float my_radius = ceilf(3.f * sqrtf(fmaxf(lambda1, lambda2)));
 	const float2 point_image = { ndc2Pix(p_proj.x, W), ndc2Pix(p_proj.y, H) };
-	const float4 con_o_val = { conic.x, conic.y, conic.z, opacities[idx] * coef };
+	const float4 con_o_val = { conic.x, conic.y, conic.z, op_eff };
 	uint2 rect_min, rect_max;
 	float tau_safe;
 	computeAnisoTileRect(point_image, con_o_val, (int)my_radius, grid, rect_min, rect_max, tau_safe);
@@ -155,6 +158,8 @@ __global__ void transmittancePreprocessPointsCUDA(
 	float3 p_view;
 	if (!in_frustum(idx, points3D, viewmatrix, projmatrix, prefiltered, p_view))
 		return;
+	if (!(p_view.z > NEAR_PLANE && isfinite(p_view.z)))
+		return;
 
 	const float3 p_orig = { points3D[3 * idx], points3D[3 * idx + 1], points3D[3 * idx + 2] };
 	const float4 p_hom = transformPoint4x4(p_orig, projmatrix);
@@ -162,7 +167,8 @@ __global__ void transmittancePreprocessPointsCUDA(
 	const float3 p_proj = { p_hom.x * p_w, p_hom.y * p_w, p_hom.z * p_w };
 	const float2 point_image = { ndc2Pix(p_proj.x, W), ndc2Pix(p_proj.y, H) };
 
-	if (point_image.x < 0 || point_image.x > W - 1 || point_image.y < 0 || point_image.y > H - 1)
+	if (!(point_image.x >= 0.0f && point_image.x <= (float)(W - 1) &&
+		  point_image.y >= 0.0f && point_image.y <= (float)(H - 1)))
 		return;
 
 	// INVARIANT #1: EUCLIDEAN ray parameter, matching ray_plane.z == tc.
@@ -245,7 +251,8 @@ transmittanceEvaluateCUDA(
 	const float4* __restrict__ conic_opacity,
 	const float4* __restrict__ ray_planes,
 	float* __restrict__ out_transmittance,
-	bool* __restrict__ inside)
+	bool* __restrict__ inside,
+	const float early_exit_t)
 {
 	auto block = cg::this_thread_block();
 	const uint32_t block_id = block.group_index().x;
@@ -269,6 +276,7 @@ transmittanceEvaluateCUDA(
 	float point_t[SAMPLES_PRE_ROUND];
 	int point_done = 0;
 	int point_num_round = 0;
+	#pragma unroll
 	for (int p = 0; p < SAMPLES_PRE_ROUND; p++)
 	{
 		const int progress = (p_round * SAMPLES_PRE_ROUND + p) * BLOCK_SIZE + block.thread_rank();
@@ -281,6 +289,10 @@ transmittanceEvaluateCUDA(
 			point_xy[p] = points2D[pid];
 			point_t[p] = point_ts[pid];
 			point_num_round++;
+		}
+		else
+		{
+			done[p] = true;
 		}
 	}
 	bool all_done = point_num_round == 0;
@@ -306,7 +318,8 @@ transmittanceEvaluateCUDA(
 			const float2 xy = collected_xy[j];
 			const float4 con_o = collected_conic_opacity[j];
 			const float4 rp = collected_ray_planes[j];
-			for (int p = 0; p < point_num_round; p++)
+			#pragma unroll
+			for (int p = 0; p < SAMPLES_PRE_ROUND; p++)
 			{
 				if (done[p])
 					continue;
@@ -353,17 +366,26 @@ transmittanceEvaluateCUDA(
 					}
 				}
 				T_gaussian[p] = test_T;
+				if (early_exit_t > 0.0f && T_point[p] < early_exit_t)
+				{
+					done[p] = true;
+					point_done++;
+				}
 			}
 			all_done = point_done == point_num_round;
 		}
 	}
 
-	for (int p = 0; p < point_num_round; p++)
+	#pragma unroll
+	for (int p = 0; p < SAMPLES_PRE_ROUND; p++)
 	{
-		// Every factor is <= 1 analytically; the clamp only absorbs float
-		// rounding in a long product and guarantees T in [0, 1].
-		out_transmittance[point_idx[p]] = fminf(1.f, fmaxf(0.f, T_point[p]));
-		inside[point_idx[p]] = true;
+		if (p < point_num_round)
+		{
+			// Every factor is <= 1 analytically; the clamp only absorbs float
+			// rounding in a long product and guarantees T in [0, 1].
+			out_transmittance[point_idx[p]] = fminf(1.f, fmaxf(0.f, T_point[p]));
+			inside[point_idx[p]] = true;
+		}
 	}
 }
 
@@ -463,13 +485,14 @@ void TRANSMITTANCE::evaluate(
 	const float4* conic_opacity,
 	const float4* ray_planes,
 	float* out_transmittance,
-	bool* inside)
+	bool* inside,
+	const float early_exit_t)
 {
-	if (num_duplicated_tiles == 0)
+	if (num_duplicated_tiles <= 0)
 		return;
 	transmittanceEvaluateCUDA<TRANSMITTANCE_SAMPLE_BATCH_SIZE> << <num_duplicated_tiles, BLOCK_SIZE >> > (
 		tile_ids, tile_offsets, gaussian_ranges, point_ranges,
 		gaussian_list, point_list,
 		W, H, points2D, point_ts, gaussians2D, conic_opacity, ray_planes,
-		out_transmittance, inside);
+		out_transmittance, inside, early_exit_t);
 }

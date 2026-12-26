@@ -683,6 +683,107 @@ evaluateTransmittancefromSingleView(
   return std::make_tuple(rendered, out_transmittance, inside);
 }
 
+std::tuple<int, torch::Tensor, torch::Tensor, torch::Tensor>
+prepareTransmittanceViewCUDA(
+	const torch::Tensor& means3D,
+	const torch::Tensor& opacity,
+	const torch::Tensor& scales,
+	const torch::Tensor& rotations,
+	const float scale_modifier,
+	const torch::Tensor& cov3D_precomp,
+	const torch::Tensor& viewmatrix,
+	const torch::Tensor& projmatrix,
+	const float tan_fovx,
+	const float tan_fovy,
+	const int image_height,
+	const int image_width,
+	const bool prefiltered,
+	const bool debug)
+{
+  const int P = means3D.size(0);
+  torch::Device device(torch::kCUDA);
+  torch::TensorOptions options(torch::kByte);
+  torch::Tensor geomBuffer    = torch::empty({0}, options.device(device));
+  torch::Tensor binningBuffer = torch::empty({0}, options.device(device));
+  torch::Tensor tileBuffer    = torch::empty({0}, options.device(device));
+
+  std::function<char*(size_t)> geomFunc    = resizeFunctional(geomBuffer);
+  std::function<char*(size_t)> binningFunc = resizeFunctional(binningBuffer);
+  std::function<char*(size_t)> tileFunc    = resizeFunctional(tileBuffer);
+
+  int rendered = 0;
+  if (P != 0)
+  {
+    rendered = CudaRasterizer::Rasterizer::prepareTransmittanceView(
+      geomFunc, binningFunc, tileFunc,
+      P, image_width, image_height,
+      means3D.contiguous().data_ptr<float>(),
+      opacity.contiguous().data_ptr<float>(),
+      scales.contiguous().data_ptr<float>(),
+      scale_modifier,
+      rotations.contiguous().data_ptr<float>(),
+      cov3D_precomp.contiguous().data_ptr<float>(),
+      viewmatrix.contiguous().data_ptr<float>(),
+      projmatrix.contiguous().data_ptr<float>(),
+      tan_fovx, tan_fovy, prefiltered, debug);
+  }
+  return std::make_tuple(rendered, geomBuffer, binningBuffer, tileBuffer);
+}
+
+std::tuple<torch::Tensor, torch::Tensor>
+queryTransmittanceViewCUDA(
+	const torch::Tensor& points3D,
+	const torch::Tensor& geomBuffer,
+	const torch::Tensor& binningBuffer,
+	const torch::Tensor& tileBuffer,
+	const int P,
+	const int num_rendered,
+	const torch::Tensor& viewmatrix,
+	const torch::Tensor& projmatrix,
+	const float tan_fovx,
+	const float tan_fovy,
+	const int image_height,
+	const int image_width,
+	const bool prefiltered,
+	const float early_exit_t,
+	const bool debug)
+{
+  const int PN = points3D.size(0);
+  auto float_opts = points3D.options().dtype(torch::kFloat32);
+  auto bool_opts  = points3D.options().dtype(torch::kBool);
+  torch::Tensor out_transmittance = torch::full({PN}, 0.0, float_opts);
+  torch::Tensor inside            = torch::full({PN}, false, bool_opts);
+
+  if (P != 0 && PN != 0)
+  {
+    torch::Device device(torch::kCUDA);
+    torch::TensorOptions options(torch::kByte);
+    torch::Tensor pointBuffer          = torch::empty({0}, options.device(device));
+    torch::Tensor point_binningBuffer  = torch::empty({0}, options.device(device));
+    torch::Tensor duplicatedtileBuffer = torch::empty({0}, options.device(device));
+
+    std::function<char*(size_t)> pointFunc          = resizeFunctional(pointBuffer);
+    std::function<char*(size_t)> point_binningFunc  = resizeFunctional(point_binningBuffer);
+    std::function<char*(size_t)> duplicatedtileFunc = resizeFunctional(duplicatedtileBuffer);
+
+    CudaRasterizer::Rasterizer::queryTransmittanceView(
+      reinterpret_cast<char*>(geomBuffer.contiguous().data_ptr()),
+      reinterpret_cast<char*>(binningBuffer.contiguous().data_ptr()),
+      reinterpret_cast<char*>(tileBuffer.contiguous().data_ptr()),
+      pointFunc, point_binningFunc, duplicatedtileFunc,
+      PN, P, num_rendered,
+      image_width, image_height,
+      points3D.contiguous().data_ptr<float>(),
+      viewmatrix.contiguous().data_ptr<float>(),
+      projmatrix.contiguous().data_ptr<float>(),
+      tan_fovx, tan_fovy, prefiltered,
+      out_transmittance.contiguous().data_ptr<float>(),
+      inside.contiguous().data_ptr<bool>(),
+      early_exit_t, debug);
+  }
+  return std::make_tuple(out_transmittance, inside);
+}
+
 torch::Tensor markVisible(
 		torch::Tensor& means3D,
 		torch::Tensor& viewmatrix,

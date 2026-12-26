@@ -79,7 +79,7 @@ namespace CudaRasterizer
 		uint32_t* sorted_tile_ids;
 		char* tile_sort_space;
 
-		static ImageState fromChunk(char*& chunk, size_t N);
+		static ImageState fromChunk(char*& chunk, size_t N, size_t num_tiles);
 	};
 
 	struct BinningState
@@ -134,6 +134,14 @@ namespace CudaRasterizer
 	{
 		char* size = nullptr;
 		T::fromChunk(size, P);
+		return ((size_t)size) + 128;
+	}
+
+	template<typename T>
+	size_t required(size_t P, size_t Q)
+	{
+		char* size = nullptr;
+		T::fromChunk(size, P, Q);
 		return ((size_t)size) + 128;
 	}
 };

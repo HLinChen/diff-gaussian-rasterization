@@ -140,6 +140,48 @@ def evaluate_transmittance_single_view_with_inside(points, means3D, opacities,
     return T, inside
 
 
+@torch.no_grad()
+def prepare_transmittance_view(means3D, opacities, scales=None, rotations=None,
+                               cov3D_precomp=None, raster_settings=None):
+    """Bin and sort frozen Gaussians ONCE for a camera view so multiple point chunks can reuse it."""
+    scales, rotations, cov3D_precomp = _prepare_transmittance_inputs(
+        means3D, scales, rotations, cov3D_precomp, raster_settings)
+    num_rendered, geomBuffer, binningBuffer, tileBuffer = _C.prepare_transmittance_view(
+        means3D, opacities, scales, rotations,
+        float(raster_settings.scale_modifier),
+        cov3D_precomp,
+        raster_settings.viewmatrix,
+        raster_settings.projmatrix,
+        float(raster_settings.tanfovx),
+        float(raster_settings.tanfovy),
+        int(raster_settings.image_height),
+        int(raster_settings.image_width),
+        bool(raster_settings.prefiltered),
+        bool(raster_settings.debug),
+    )
+    return (int(num_rendered), int(means3D.size(0)), geomBuffer, binningBuffer, tileBuffer, raster_settings)
+
+
+@torch.no_grad()
+def query_transmittance_view(points, prepared_view, early_exit_t=0.0):
+    """Evaluate T(x) on `points` against a view previously binned by `prepare_transmittance_view`."""
+    num_rendered, P, geomBuffer, binningBuffer, tileBuffer, rs = prepared_view
+    if points.ndimension() != 2 or points.size(1) != 3:
+        raise ValueError("points must have dimensions (num_points, 3)")
+    T, inside = _C.query_transmittance_view(
+        points.contiguous(),
+        geomBuffer, binningBuffer, tileBuffer,
+        int(P), int(num_rendered),
+        rs.viewmatrix, rs.projmatrix,
+        float(rs.tanfovx), float(rs.tanfovy),
+        int(rs.image_height), int(rs.image_width),
+        bool(rs.prefiltered),
+        float(early_exit_t),
+        bool(rs.debug),
+    )
+    return T, inside
+
+
 def rasterize_gaussians(
     means3D,
     means2D,
