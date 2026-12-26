@@ -67,6 +67,6 @@
 // one block covers BLOCK_SIZE * TRANSMITTANCE_SAMPLE_BATCH_SIZE points.
 // `countPointBatches` and the evaluate kernel MUST use the same value.
 // ---------------------------------------------------------------------------
-#define TRANSMITTANCE_SAMPLE_BATCH_SIZE 1
+#define TRANSMITTANCE_SAMPLE_BATCH_SIZE 4
 
 #endif

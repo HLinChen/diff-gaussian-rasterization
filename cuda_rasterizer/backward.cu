@@ -151,9 +151,8 @@ __device__ void computeColorFromSH(
 // Backward version of INVERSE 2D covariance matrix computation
 // (due to length launched as separate kernel before other 
 // backward steps contained in preprocess)
-__global__ void computeCov2DCUDA(int P,
+__device__ __forceinline__ void computeCov2DDevice(int idx,
 	const float3* means,
-	const int* radii,
 	const float* cov3Ds,
 	const float h_x, float h_y,
 	const float tan_fovx, float tan_fovy,
@@ -162,13 +161,9 @@ __global__ void computeCov2DCUDA(int P,
 	const float* coefs,
 	const float* view_matrix,
 	const float* dL_dconics,
-	float3* dL_dmeans,
-	float* dL_dcov)
+	glm::vec3& dL_dmean_out,
+	float dL_dcov_out[6])
 {
-	auto idx = cg::this_grid().thread_rank();
-	if (idx >= P || !(radii[idx] > 0))
-		return;
-
 	// Reading location of 3D covariance for this Gaussian
 	const float* cov3D = cov3Ds + 6 * idx;
 
@@ -256,22 +251,22 @@ __global__ void computeCov2DCUDA(int P,
 		// Gradients of loss L w.r.t. each 3D covariance matrix (Vrk) entry,
 		// given gradients w.r.t. 2D covariance matrix (diagonal).
 		// cov2D = transpose(T) * transpose(Vrk) * T;
-		dL_dcov[6 * idx + 0] = (T[0][0] * T[0][0] * dL_da + T[0][0] * T[1][0] * dL_db + T[1][0] * T[1][0] * dL_dc);
-		dL_dcov[6 * idx + 3] = (T[0][1] * T[0][1] * dL_da + T[0][1] * T[1][1] * dL_db + T[1][1] * T[1][1] * dL_dc);
-		dL_dcov[6 * idx + 5] = (T[0][2] * T[0][2] * dL_da + T[0][2] * T[1][2] * dL_db + T[1][2] * T[1][2] * dL_dc);
+		dL_dcov_out[0] = (T[0][0] * T[0][0] * dL_da + T[0][0] * T[1][0] * dL_db + T[1][0] * T[1][0] * dL_dc);
+		dL_dcov_out[3] = (T[0][1] * T[0][1] * dL_da + T[0][1] * T[1][1] * dL_db + T[1][1] * T[1][1] * dL_dc);
+		dL_dcov_out[5] = (T[0][2] * T[0][2] * dL_da + T[0][2] * T[1][2] * dL_db + T[1][2] * T[1][2] * dL_dc);
 
 		// Gradients of loss L w.r.t. each 3D covariance matrix (Vrk) entry, 
 		// given gradients w.r.t. 2D covariance matrix (off-diagonal).
 		// Off-diagonal elements appear twice --> double the gradient.
 		// cov2D = transpose(T) * transpose(Vrk) * T;
-		dL_dcov[6 * idx + 1] = 2 * T[0][0] * T[0][1] * dL_da + (T[0][0] * T[1][1] + T[0][1] * T[1][0]) * dL_db + 2 * T[1][0] * T[1][1] * dL_dc;
-		dL_dcov[6 * idx + 2] = 2 * T[0][0] * T[0][2] * dL_da + (T[0][0] * T[1][2] + T[0][2] * T[1][0]) * dL_db + 2 * T[1][0] * T[1][2] * dL_dc;
-		dL_dcov[6 * idx + 4] = 2 * T[0][2] * T[0][1] * dL_da + (T[0][1] * T[1][2] + T[0][2] * T[1][1]) * dL_db + 2 * T[1][1] * T[1][2] * dL_dc;
+		dL_dcov_out[1] = 2 * T[0][0] * T[0][1] * dL_da + (T[0][0] * T[1][1] + T[0][1] * T[1][0]) * dL_db + 2 * T[1][0] * T[1][1] * dL_dc;
+		dL_dcov_out[2] = 2 * T[0][0] * T[0][2] * dL_da + (T[0][0] * T[1][2] + T[0][2] * T[1][0]) * dL_db + 2 * T[1][0] * T[1][2] * dL_dc;
+		dL_dcov_out[4] = 2 * T[0][2] * T[0][1] * dL_da + (T[0][1] * T[1][2] + T[0][2] * T[1][1]) * dL_db + 2 * T[1][1] * T[1][2] * dL_dc;
 	}
 	else
 	{
 		for (int i = 0; i < 6; i++)
-			dL_dcov[6 * idx + i] = 0;
+			dL_dcov_out[i] = 0.0f;
 	}
 
 	// Gradients of loss w.r.t. upper 2x3 portion of intermediate matrix T
@@ -312,33 +307,16 @@ __global__ void computeCov2DCUDA(int P,
 	// Gradients of loss w.r.t. Gaussian means, but only the portion 
 	// that is caused because the mean affects the covariance matrix.
 	// Additional mean gradient is accumulated in BACKWARD::preprocess.
-	dL_dmeans[idx] = dL_dmean;
+	dL_dmean_out = glm::vec3(dL_dmean.x, dL_dmean.y, dL_dmean.z);
 }
 
 // ---------------------------------------------------------------------------
 // Backward of the GGGS ray parameterisation  ray_plane = { px, py, tc, rsigma }
-//
-// Ported from GGGS' render_backward.cu::computeCov2DCUDA, restricted to the
-// ray-plane terms (this repository keeps its own, untouched, computeCov2DCUDA
-// for the conic path).
-//
-// The analytic ray-plane normal (`dL_dray_plane_normals != nullptr`) adds back
-// GGGS' dL_dnJ chain (render_backward.cu:438-516); when it is nullptr the
-// per-Gaussian normals come from Python and dL_dnormal == 0, hence dL_dnJ == 0
-// and dL_du_nJ == dL_dv_nJ == dL_dz_nJ == 0 -- i.e. the legacy behaviour is
-// recovered bit for bit.
-//
-// Ordering contract:
-//   computeCov2DCUDA               (ASSIGNS dL_dmeans, dL_dcov)
-//   computeRayPlaneBackwardCUDA    (ACCUMULATES into dL_dmeans, dL_dcov)  <-- here
-//   preprocessCUDA                 (adds mean2D/depth/SH terms, and turns
-//                                   dL_dcov3D into dL_dscale / dL_drot)
-//
-// CRITICAL: this kernel never writes dL_dmean2D or dL_dmean2D_densify.
+// Fused device helper: accumulates directly into register-resident
+// dL_dmean_acc and dL_dcov_acc[6], eliminating global dL_dcov3D traffic.
 // ---------------------------------------------------------------------------
-__global__ void computeRayPlaneBackwardCUDA(int P,
+__device__ __forceinline__ void computeRayPlaneBackwardDevice(int idx,
 	const float3* means,
-	const int* radii,
 	const float* cov3Ds,
 	const glm::vec3* scales,
 	const glm::vec4* rotations,
@@ -348,12 +326,9 @@ __global__ void computeRayPlaneBackwardCUDA(int P,
 	const float* view_matrix,
 	const float4* dL_dray_planes,
 	const float3* dL_dray_plane_normals,
-	glm::vec3* dL_dmeans,
-	float* dL_dcov)
+	glm::vec3& dL_dmean_acc,
+	float dL_dcov_acc[6])
 {
-	auto idx = cg::this_grid().thread_rank();
-	if (idx >= P || !(radii[idx] > 0))
-		return;
 
 	// Either source of gradient may be absent (median depth off / analytic
 	// normal off); a null buffer reads as an exact zero gradient.
@@ -605,15 +580,13 @@ __global__ void computeRayPlaneBackwardCUDA(int P,
 		}
 	}
 
-	// Accumulate (symmetric storage, upper triangle).  Exactly one thread owns
-	// `idx` in this kernel and computeCov2DCUDA has already completed, so a
-	// plain read-modify-write is safe.
-	dL_dcov[6 * idx + 0] += dL_dVrk[0][0];
-	dL_dcov[6 * idx + 1] += dL_dVrk[0][1] + dL_dVrk[1][0];
-	dL_dcov[6 * idx + 2] += dL_dVrk[0][2] + dL_dVrk[2][0];
-	dL_dcov[6 * idx + 3] += dL_dVrk[1][1];
-	dL_dcov[6 * idx + 4] += dL_dVrk[1][2] + dL_dVrk[2][1];
-	dL_dcov[6 * idx + 5] += dL_dVrk[2][2];
+	// Accumulate into register-resident dL_dcov_acc and dL_dmean_acc.
+	dL_dcov_acc[0] += dL_dVrk[0][0];
+	dL_dcov_acc[1] += dL_dVrk[0][1] + dL_dVrk[1][0];
+	dL_dcov_acc[2] += dL_dVrk[0][2] + dL_dVrk[2][0];
+	dL_dcov_acc[3] += dL_dVrk[1][1];
+	dL_dcov_acc[4] += dL_dVrk[1][2] + dL_dVrk[2][1];
+	dL_dcov_acc[5] += dL_dVrk[2][2];
 
 	// --- gradient w.r.t. the 3D mean -------------------------------------
 	const float tz = 1.0f / t.z;
@@ -625,12 +598,12 @@ __global__ void computeRayPlaneBackwardCUDA(int P,
 	const float3 dL_dmean = transformVec4x3Transpose(
 		{ dL_dtx + dL_dt.x, dL_dty + dL_dt.y, dL_dtz + dL_dt.z }, view_matrix);
 
-	dL_dmeans[idx] += glm::vec3(dL_dmean.x, dL_dmean.y, dL_dmean.z);
+	dL_dmean_acc += glm::vec3(dL_dmean.x, dL_dmean.y, dL_dmean.z);
 }
 
 // Backward pass for the conversion of scale and rotation to a
-// 3D covariance matrix for each Gaussian.
-__device__ void computeCov3D(int idx, const glm::vec3 scale, float mod, const glm::vec4 rot, const float* dL_dcov3Ds, glm::vec3* dL_dscales, glm::vec4* dL_drots)
+// 3D covariance matrix for each Gaussian (reads register-resident dL_dcov3D[6]).
+__device__ __forceinline__ void computeCov3D(int idx, const glm::vec3 scale, float mod, const glm::vec4 rot, const float dL_dcov3D[6], glm::vec3* dL_dscales, glm::vec4* dL_drots)
 {
 	// Recompute (intermediate) results for the 3D covariance computation.
 	glm::vec4 q = rot;// / glm::length(rot);
@@ -653,11 +626,6 @@ __device__ void computeCov3D(int idx, const glm::vec3 scale, float mod, const gl
 	S[2][2] = s.z;
 
 	glm::mat3 M = S * R;
-
-	const float* dL_dcov3D = dL_dcov3Ds + 6 * idx;
-
-	glm::vec3 dunc(dL_dcov3D[0], dL_dcov3D[3], dL_dcov3D[5]);
-	glm::vec3 ounc = 0.5f * glm::vec3(dL_dcov3D[1], dL_dcov3D[2], dL_dcov3D[4]);
 
 	// Convert per-element covariance loss gradients to matrix form
 	glm::mat3 dL_dSigma = glm::mat3(
@@ -695,9 +663,9 @@ __device__ void computeCov3D(int idx, const glm::vec3 scale, float mod, const gl
 	*dL_drot = float4{ dL_dq.x, dL_dq.y, dL_dq.z, dL_dq.w };//dnormvdv(float4{ rot.x, rot.y, rot.z, rot.w }, float4{ dL_dq.x, dL_dq.y, dL_dq.z, dL_dq.w });
 }
 
-// Backward pass of the preprocessing steps, except
-// for the covariance computation and inversion
-// (those are handled by a previous kernel call)
+// Fused backward preprocess kernel: combines computeCov2D + computeRayPlaneBackward +
+// preprocessCUDA in a single pass with register-resident dL_dcov_local[6] & dL_dmean_local,
+// eliminating 55 MB global dL_dcov3D traffic and skipping SH backward when dL_dcolor == 0.
 template<int C>
 __global__ void preprocessCUDA(
 	int P, int D, int M,
@@ -708,11 +676,15 @@ __global__ void preprocessCUDA(
 	const glm::vec3* scales,
 	const glm::vec4* rotations,
 	const float scale_modifier,
+	const float* cov3Ds,
 	const float* view,
 	const float* proj,
+	const float focal_x, float focal_y,
+	const float tan_fovx, float tan_fovy,
 	const glm::vec3* campos,
 	const float* dirs,
 	const float3* dL_dmean2D,
+	const float* dL_dconics,
 	glm::vec3* dL_dmeans,
 	const float3* dL_dxyz_view,
 	float* dL_dcolor,
@@ -721,6 +693,12 @@ __global__ void preprocessCUDA(
 	float* dL_dsh,
 	glm::vec3* dL_dscale,
 	glm::vec4* dL_drot,
+	const float4* conic_opacity,
+	const float* coefs,
+	const float kernel_size,
+	const float4* dL_dray_planes,
+	const float3* dL_dray_plane_normals,
+	const bool do_ray_plane_bwd,
 	const float* sh_dc,
 	const float* sh_rest,
 	int M_rest,
@@ -731,51 +709,65 @@ __global__ void preprocessCUDA(
 	if (idx >= P || !(radii[idx] > 0))
 		return;
 
-	float3 m = means[idx];
+	// 1. 2D conic backward -> register-resident dL_dmean_local & dL_dcov_local[6]
+	glm::vec3 dL_dmean_local(0.0f);
+	float dL_dcov_local[6] = { 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f };
+	computeCov2DDevice(
+		idx, means, cov3Ds, focal_x, focal_y, tan_fovx, tan_fovy,
+		kernel_size, conic_opacity, coefs, view, dL_dconics,
+		dL_dmean_local, dL_dcov_local);
 
-	// Taking care of gradients from the screenspace points
-	float4 m_hom = transformPoint4x4(m, proj);
-	float m_w = 1.0f / (m_hom.w + 0.0000001f);
-
-	// Compute loss gradient w.r.t. 3D means due to gradients of 2D means
-	// from rendering procedure
-	glm::vec3 dL_dmean;
-	float mul1 = (proj[0] * m.x + proj[4] * m.y + proj[8] * m.z + proj[12]) * m_w * m_w;
-	float mul2 = (proj[1] * m.x + proj[5] * m.y + proj[9] * m.z + proj[13]) * m_w * m_w;
-	dL_dmean.x = (proj[0] * m_w - proj[3] * mul1) * dL_dmean2D[idx].x + (proj[1] * m_w - proj[3] * mul2) * dL_dmean2D[idx].y;
-	dL_dmean.y = (proj[4] * m_w - proj[7] * mul1) * dL_dmean2D[idx].x + (proj[5] * m_w - proj[7] * mul2) * dL_dmean2D[idx].y;
-	dL_dmean.z = (proj[8] * m_w - proj[11] * mul1) * dL_dmean2D[idx].x + (proj[9] * m_w - proj[11] * mul2) * dL_dmean2D[idx].y;
-
-	// That's the second part of the mean gradient. Previous computation
-	// of cov2D and following SH conversion also affects it.
-	dL_dmeans[idx] += dL_dmean;
-
-	// the w must be equal to 1 for view^T * [x,y,z,1]
-	float3 m_view = transformPoint4x3(m, view);
-
-	// Compute loss gradient w.r.t. 3D means due to gradients of depth
-	// from rendering procedure
-	glm::vec3 dL_dmean2;
-
-	if (dirs == nullptr) {
-		dL_dmean2.x = view[2] * dL_ddepth[idx];
-		dL_dmean2.y = view[6] * dL_ddepth[idx];
-		dL_dmean2.z = view[10] * dL_ddepth[idx];
-	} else {
-		dL_dmean2.x = view[0] * dL_dxyz_view[idx].x + view[1] * dL_dxyz_view[idx].y + view[2] * dL_dxyz_view[idx].z;
-		dL_dmean2.y = view[4] * dL_dxyz_view[idx].x + view[5] * dL_dxyz_view[idx].y + view[6] * dL_dxyz_view[idx].z;
-		dL_dmean2.z = view[8] * dL_dxyz_view[idx].x + view[9] * dL_dxyz_view[idx].y + view[10] * dL_dxyz_view[idx].z;
+	// 2. GGGS ray-plane / analytic normal backward -> accumulate in registers
+	if (do_ray_plane_bwd)
+	{
+		computeRayPlaneBackwardDevice(
+			idx, means, cov3Ds, scales, rotations, scale_modifier,
+			focal_x, focal_y, tan_fovx, tan_fovy, view,
+			dL_dray_planes, dL_dray_plane_normals,
+			dL_dmean_local, dL_dcov_local);
 	}
 
-	dL_dmeans[idx] += dL_dmean2;
+	float3 m = means[idx];
 
-	// Compute gradient updates due to computing colors from SHs
-	if (shs || sh_dc)
+	// 3. Screenspace mean2D backward
+	float4 m_hom = transformPoint4x4(m, proj);
+	float m_w = 1.0f / (m_hom.w + 0.0000001f);
+	float mul1 = (proj[0] * m.x + proj[4] * m.y + proj[8] * m.z + proj[12]) * m_w * m_w;
+	float mul2 = (proj[1] * m.x + proj[5] * m.y + proj[9] * m.z + proj[13]) * m_w * m_w;
+	const float3 dm2d = dL_dmean2D[idx];
+	dL_dmean_local.x += (proj[0] * m_w - proj[3] * mul1) * dm2d.x + (proj[1] * m_w - proj[3] * mul2) * dm2d.y;
+	dL_dmean_local.y += (proj[4] * m_w - proj[7] * mul1) * dm2d.x + (proj[5] * m_w - proj[7] * mul2) * dm2d.y;
+	dL_dmean_local.z += (proj[8] * m_w - proj[11] * mul1) * dm2d.x + (proj[9] * m_w - proj[11] * mul2) * dm2d.y;
+
+	// 4. Depth / xyz_view backward
+	if (dirs == nullptr) {
+		const float ddd = dL_ddepth[idx];
+		dL_dmean_local.x += view[2] * ddd;
+		dL_dmean_local.y += view[6] * ddd;
+		dL_dmean_local.z += view[10] * ddd;
+	} else {
+		const float3 dxyz = dL_dxyz_view[idx];
+		dL_dmean_local.x += view[0] * dxyz.x + view[1] * dxyz.y + view[2] * dxyz.z;
+		dL_dmean_local.y += view[4] * dxyz.x + view[5] * dxyz.y + view[6] * dxyz.z;
+		dL_dmean_local.z += view[8] * dxyz.x + view[9] * dxyz.y + view[10] * dxyz.z;
+	}
+
+	// Single global write of dL_dmeans[idx] (computeColorFromSH accumulates into it if non-zero)
+	dL_dmeans[idx] = dL_dmean_local;
+
+	// 5. SH backward with zero-grad early-out
+	if ((shs || sh_dc) && (dL_dcolor[3 * idx + 0] != 0.0f || dL_dcolor[3 * idx + 1] != 0.0f || dL_dcolor[3 * idx + 2] != 0.0f))
 		computeColorFromSH(idx, D, M, (glm::vec3*)means, *campos, shs, sh_dc, sh_rest, M_rest, clamped, (glm::vec3*)dL_dcolor, (glm::vec3*)dL_dmeans, (glm::vec3*)dL_dsh, (glm::vec3*)dL_dsh_dc, (glm::vec3*)dL_dsh_rest);
 
-	// Compute gradient updates due to computing covariance from scale/rotation
+	// 6. Scale / rotation backward from register-resident dL_dcov_local[6], or write out dL_dcov3D if precomp
 	if (scales)
-		computeCov3D(idx, scales[idx], scale_modifier, rotations[idx], dL_dcov3D, dL_dscale, dL_drot);
+		computeCov3D(idx, scales[idx], scale_modifier, rotations[idx], dL_dcov_local, dL_dscale, dL_drot);
+	if (dL_dcov3D != nullptr)
+	{
+		#pragma unroll
+		for (int i = 0; i < 6; i++)
+			dL_dcov3D[6 * idx + i] = dL_dcov_local[i];
+	}
 }
 
 // float3 is three CONTIGUOUS floats, so &v.x + ch addresses channel `ch`.
@@ -839,12 +831,17 @@ medianDepthBackwardCUDA(
 	float4* __restrict__ dL_dray_planes,
 	const float kernel_size,
 	const bool median_depth_opacity_grad,
-	const bool median_depth_densify_grad)
+	const bool median_depth_densify_grad,
+	const uint32_t* __restrict__ sorted_tile_ids)
 {
 	auto block = cg::this_thread_block();
 	const uint32_t horizontal_blocks = (W + BLOCK_X - 1) / BLOCK_X;
-	const uint32_t block_id = block.group_index().y * horizontal_blocks + block.group_index().x;
-	const uint2 pix_min = { block.group_index().x * BLOCK_X, block.group_index().y * BLOCK_Y };
+	const uint32_t block_id = (sorted_tile_ids != nullptr)
+		? sorted_tile_ids[block.group_index().x]
+		: (block.group_index().y * horizontal_blocks + block.group_index().x);
+	const uint32_t tile_x = block_id % horizontal_blocks;
+	const uint32_t tile_y = block_id / horizontal_blocks;
+	const uint2 pix_min = { tile_x * BLOCK_X, tile_y * BLOCK_Y };
 	const uint2 pix = { pix_min.x + block.thread_index().x, pix_min.y + block.thread_index().y };
 	const uint32_t pix_id = W * pix.y + pix.x;
 	const float2 pixf = { (float)pix.x, (float)pix.y };
@@ -1081,14 +1078,19 @@ renderCUDA(
 	const float kernel_size,
 	// --- GGGS analytic ray-plane normal -----------------------------------
 	const float3* __restrict__ ray_plane_normals,
-	float3* __restrict__ dL_dray_plane_normals
+	float3* __restrict__ dL_dray_plane_normals,
+	const uint32_t* __restrict__ sorted_tile_ids
 )
 {
 	// We rasterize again. Compute necessary block info.
 	auto block = cg::this_thread_block();
 	const uint32_t horizontal_blocks = (W + BLOCK_X - 1) / BLOCK_X;
-	const uint32_t block_id = block.group_index().y * horizontal_blocks + block.group_index().x;
-	const uint2 pix_min = { block.group_index().x * BLOCK_X, block.group_index().y * BLOCK_Y };
+	const uint32_t block_id = (sorted_tile_ids != nullptr)
+		? sorted_tile_ids[block.group_index().x]
+		: (block.group_index().y * horizontal_blocks + block.group_index().x);
+	const uint32_t tile_x = block_id % horizontal_blocks;
+	const uint32_t tile_y = block_id / horizontal_blocks;
+	const uint2 pix_min = { tile_x * BLOCK_X, tile_y * BLOCK_Y };
 	const uint2 pix_max = { min(pix_min.x + BLOCK_X, W), min(pix_min.y + BLOCK_Y , H) };
 	const uint2 pix = { pix_min.x + block.thread_index().x, pix_min.y + block.thread_index().y };
 	const uint32_t pix_id = W * pix.y + pix.x;
@@ -1110,7 +1112,7 @@ renderCUDA(
 
 	__shared__ int collected_id[BLOCK_SIZE];
 	__shared__ float2 collected_xy[BLOCK_SIZE];
-	__shared__ float3 collected_xyz[BLOCK_SIZE];
+	__shared__ float collected_n_dot_x[HAS_DIRS ? BLOCK_SIZE : 1];
 	__shared__ float4 collected_conic_opacity[BLOCK_SIZE];
 	__shared__ float collected_colors[C * BLOCK_SIZE];
 	__shared__ float collected_depths[(!HAS_DIRS) ? BLOCK_SIZE : 1];
@@ -1217,15 +1219,19 @@ renderCUDA(
 			const int coll_id = point_list[range.x + max_c - progress - 1];
 			collected_id[block.thread_rank()] = coll_id;
 			collected_xy[block.thread_rank()] = points_xy_image[coll_id];
-			collected_xyz[block.thread_rank()] = points_xyz_view[coll_id];
 			collected_conic_opacity[block.thread_rank()] = conic_opacity[coll_id];
 			for (int ch = 0; ch < C; ch++)
 				collected_colors[ch * BLOCK_SIZE + block.thread_rank()] = colors[coll_id * C + ch];
 			if constexpr (!HAS_DIRS)
 				collected_depths[block.thread_rank()] = depths[coll_id];
+			float3 n_geo_tid = { 0.0f, 0.0f, 0.0f };
 			if constexpr (HAS_PY_NORMALS)
-				for (int ch = 0; ch < 3; ch++)
-					collected_normals[ch * BLOCK_SIZE + block.thread_rank()] = normals[coll_id * 3 + ch];
+			{
+				n_geo_tid = { normals[coll_id * 3], normals[coll_id * 3 + 1], normals[coll_id * 3 + 2] };
+				collected_normals[0 * BLOCK_SIZE + block.thread_rank()] = n_geo_tid.x;
+				collected_normals[1 * BLOCK_SIZE + block.thread_rank()] = n_geo_tid.y;
+				collected_normals[2 * BLOCK_SIZE + block.thread_rank()] = n_geo_tid.z;
+			}
 			if constexpr (HAS_OBJECTS) {
 				for (int ch = 0; ch < O; ch++)
 					collected_objects[ch * BLOCK_SIZE + block.thread_rank()] = objects[coll_id * O + ch];
@@ -1234,7 +1240,14 @@ renderCUDA(
 			if constexpr (HAS_KERNEL_SIZE)
 				collected_coefs[block.thread_rank()] = coefs[coll_id];
 			if constexpr (ANALYTIC_NORMAL)
-				collected_anormals[block.thread_rank()] = ray_plane_normals[coll_id];
+			{
+				const float3 an = ray_plane_normals[coll_id];
+				collected_anormals[block.thread_rank()] = an;
+				if constexpr (!HAS_PY_NORMALS)
+					n_geo_tid = an;
+			}
+			if constexpr (HAS_DIRS)
+				collected_n_dot_x[block.thread_rank()] = dot(n_geo_tid, points_xyz_view[coll_id]);
 		}
 		block.sync();
 
@@ -1252,7 +1265,6 @@ renderCUDA(
 			bool hit = inside && (cur_contrib < (uint32_t)last_contributor);
 
 			const float2 xy = collected_xy[j];
-			const float3 xyz = collected_xyz[j];
 			const bool inside_g = collected_inside[j];
 			const float2 d = { xy.x - pixf.x, xy.y - pixf.y };
 			const float4 con_o = collected_conic_opacity[j];
@@ -1294,7 +1306,7 @@ renderCUDA(
 							normal_out = normal_geo;
 						}
 						if constexpr (HAS_DIRS)
-							c_d = intersect(xyz, normal_geo, dir_pix);
+							c_d = (collected_n_dot_x[j] / dot(normal_geo, dir_pix)) * dir_pix.z;
 						else
 							c_d = collected_depths[j];
 						if (c_d < NEAR_PLANE)
@@ -1382,7 +1394,8 @@ renderCUDA(
 						if (dirs != nullptr) {
 							const float pro_dot = dot(normal_geo, dir_pix);
 							if (fabsf(pro_dot) > 1e-8f) {
-								dL_dnormal_depth = dL_dd_j * dir_pix.z * (pro_dot * xyz - dir_pix * (dot(normal_geo, xyz))) / (pro_dot * pro_dot);
+								const float3 xyz = points_xyz_view[global_id];
+								dL_dnormal_depth = dL_dd_j * dir_pix.z * (pro_dot * xyz - dir_pix * collected_n_dot_x[j]) / (pro_dot * pro_dot);
 								g_xyz = dL_dd_j * dir_pix.z * normal_geo / pro_dot;
 								write_normal_depth = true;
 							}
@@ -1567,53 +1580,7 @@ void BACKWARD::preprocess(
 	float* dL_dsh_dc,
 	float* dL_dsh_rest)
 {
-	// Propagate gradients for the path of 2D conic matrix computation.
-	// Somewhat long, thus it is its own kernel rather than being part of
-	// "preprocess". When done, loss gradient w.r.t. 3D means has been
-	// modified and gradient w.r.t. 3D covariance matrix has been computed.
-	computeCov2DCUDA << <(P + 255) / 256, 256 >> > (
-		P,
-		means3D,
-		radii,
-		cov3Ds,
-		focal_x,
-		focal_y,
-		tan_fovx,
-		tan_fovy,
-		kernel_size,
-		conic_opacity,
-		coefs,
-		viewmatrix,
-		dL_dconic,
-		(float3*)dL_dmean3D,
-		dL_dcov3D);
-
-	// GGGS continuous median depth / analytic ray-plane normal: fold
-	// dL/d(ray_plane) and dL/d(ray-plane normal) into dL/d(mean3D) and
-	// dL/d(cov3D).  MUST sit between computeCov2DCUDA (which *assigns*) and
-	// preprocessCUDA (whose computeCov3D consumes dL_dcov3D).
-	if (return_median_depth || use_analytic_normal)
-		computeRayPlaneBackwardCUDA << <(P + 255) / 256, 256 >> > (
-			P,
-			means3D,
-			radii,
-			cov3Ds,
-			scales,
-			rotations,
-			scale_modifier,
-			focal_x,
-			focal_y,
-			tan_fovx,
-			tan_fovy,
-			viewmatrix,
-			return_median_depth ? dL_dray_planes : nullptr,
-			use_analytic_normal ? dL_dray_plane_normals : nullptr,
-			dL_dmean3D,
-			dL_dcov3D);
-
-	// Propagate gradients for remaining steps: finish 3D mean gradients,
-	// propagate color gradients to SH (if desireD), propagate 3D covariance
-	// matrix gradients to scale and rotation.
+	// Single fused preprocess backward kernel (cov2D + ray_plane + mean2D/depth/SH/cov3D).
 	preprocessCUDA<NUM_CHANNELS> << < (P + 255) / 256, 256 >> > (
 		P, D, M,
 		(float3*)means3D,
@@ -1623,11 +1590,17 @@ void BACKWARD::preprocess(
 		(glm::vec3*)scales,
 		(glm::vec4*)rotations,
 		scale_modifier,
+		cov3Ds,
 		viewmatrix,
 		projmatrix,
+		focal_x,
+		focal_y,
+		tan_fovx,
+		tan_fovy,
 		campos,
 		dirs,
 		(float3*)dL_dmean2D,
+		dL_dconic,
 		(glm::vec3*)dL_dmean3D,
 		(float3*)dL_dxyz_view,
 		dL_dcolor,
@@ -1636,6 +1609,12 @@ void BACKWARD::preprocess(
 		dL_dsh,
 		dL_dscale,
 		dL_drot,
+		conic_opacity,
+		coefs,
+		kernel_size,
+		return_median_depth ? dL_dray_planes : nullptr,
+		use_analytic_normal ? dL_dray_plane_normals : nullptr,
+		(return_median_depth || use_analytic_normal),
 		sh_dc,
 		sh_rest,
 		M_rest,
@@ -1687,8 +1666,11 @@ void BACKWARD::render(
 	const bool median_depth_densify_grad,
 	const float3* ray_plane_normals,
 	float3* dL_dray_plane_normals,
-	const bool use_analytic_normal)
+	const bool use_analytic_normal,
+	const uint32_t* sorted_tile_ids)
 {
+	const dim3 launch_grid = (sorted_tile_ids != nullptr) ? dim3(grid.x * grid.y, 1, 1) : grid;
+
 	// Overlap medianDepthBackwardCUDA with BACKWARD::renderCUDA on a dedicated non-blocking stream.
 	// Both kernels only update shared gradient buffers via atomicAdd and read read-only forward state.
 	static cudaStream_t s_med_bwd = nullptr;
@@ -1709,7 +1691,7 @@ void BACKWARD::render(
 		}
 		cudaEventRecord(ev_bwd_start, 0);
 		cudaStreamWaitEvent(s_med_bwd, ev_bwd_start, 0);
-		medianDepthBackwardCUDA << <grid, block, 0, s_med_bwd >> >(
+		medianDepthBackwardCUDA << <launch_grid, block, 0, s_med_bwd >> >(
 			ranges,
 			point_list,
 			W, H,
@@ -1732,12 +1714,13 @@ void BACKWARD::render(
 			dL_dray_planes,
 			kernel_size,
 			median_depth_opacity_grad,
-			median_depth_densify_grad);
+			median_depth_densify_grad,
+			sorted_tile_ids);
 		cudaEventRecord(ev_med_done, s_med_bwd);
 	}
 
 #define RENDER_BACKWARD_CUDA_CALL(ANALYTIC_FLAG, PY_NORM_FLAG, DIRS_FLAG, OBJ_FLAG, KS_FLAG) \
-	renderCUDA<NUM_CHANNELS, NUM_OBJECTS, ANALYTIC_FLAG, PY_NORM_FLAG, DIRS_FLAG, OBJ_FLAG, KS_FLAG> << <grid, block >> >( \
+	renderCUDA<NUM_CHANNELS, NUM_OBJECTS, ANALYTIC_FLAG, PY_NORM_FLAG, DIRS_FLAG, OBJ_FLAG, KS_FLAG> << <launch_grid, block >> >( \
 		ranges,                                                                     \
 		point_list,                                                                 \
 		W, H,                                                                       \
@@ -1769,7 +1752,8 @@ void BACKWARD::render(
 		max_contrib,                                                                \
 		kernel_size,                                                                \
 		ray_plane_normals,                                                          \
-		dL_dray_plane_normals)
+		dL_dray_plane_normals,                                                      \
+		sorted_tile_ids)
 
 	const bool has_py_normals = (!use_analytic_normal) || (normals != nullptr);
 	const bool has_dirs = (dirs != nullptr);

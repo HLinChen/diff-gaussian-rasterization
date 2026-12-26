@@ -71,6 +71,13 @@ namespace CudaRasterizer
 		// backward does not have to re-derive it).
 		float* median_t;
 		float* median_dTdt;
+		// --- appended for LPT tile load-balancing -------------------------
+		size_t tile_sort_size;
+		uint32_t* tile_keys_unsorted;
+		uint32_t* tile_keys_sorted;
+		uint32_t* tile_ids_unsorted;
+		uint32_t* sorted_tile_ids;
+		char* tile_sort_space;
 
 		static ImageState fromChunk(char*& chunk, size_t N);
 	};

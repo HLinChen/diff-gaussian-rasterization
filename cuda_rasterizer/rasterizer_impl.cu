@@ -184,6 +184,17 @@ __global__ void identifyTileRanges(int L, uint64_t* point_list_keys, uint2* rang
 		ranges[currtile].y = L;
 }
 
+__global__ void prepareLptTilesCUDA(int num_tiles, const uint2* __restrict__ ranges,
+	uint32_t* __restrict__ tile_keys, uint32_t* __restrict__ tile_ids)
+{
+	auto idx = cg::this_grid().thread_rank();
+	if (idx >= num_tiles)
+		return;
+	const uint2 r = ranges[idx];
+	tile_keys[idx] = 0xFFFFFFFFu - (r.y - r.x);
+	tile_ids[idx] = (uint32_t)idx;
+}
+
 // Mark Gaussians as visible/invisible, based on view frustum testing
 void CudaRasterizer::Rasterizer::markVisible(
 	int P,
@@ -233,6 +244,17 @@ CudaRasterizer::ImageState CudaRasterizer::ImageState::fromChunk(char*& chunk, s
 	obtain(chunk, img.max_contrib, N, 128);
 	obtain(chunk, img.median_t, N, 128);
 	obtain(chunk, img.median_dTdt, N, 128);
+	// LPT tile scheduling buffers (max_tiles <= ceil(N / 256) + 64, ~20 KB for 1500x835).
+	const size_t max_tiles = (N + (size_t)(BLOCK_X * BLOCK_Y) - 1) / (size_t)(BLOCK_X * BLOCK_Y) + 64;
+	obtain(chunk, img.tile_keys_unsorted, max_tiles, 128);
+	obtain(chunk, img.tile_keys_sorted, max_tiles, 128);
+	obtain(chunk, img.tile_ids_unsorted, max_tiles, 128);
+	obtain(chunk, img.sorted_tile_ids, max_tiles, 128);
+	cub::DeviceRadixSort::SortPairs(
+		nullptr, img.tile_sort_size,
+		img.tile_keys_unsorted, img.tile_keys_sorted,
+		img.tile_ids_unsorted, img.sorted_tile_ids, max_tiles);
+	obtain(chunk, img.tile_sort_space, img.tile_sort_size, 128);
 	return img;
 }
 
@@ -434,6 +456,20 @@ int CudaRasterizer::Rasterizer::forward(
 			imgState.ranges);
 	CHECK_CUDA(, debug);
 
+	// LPT tile load-balancing: sort tiles descending by Gaussian count (~15 us for 5k tiles).
+	const int num_tiles = (int)(tile_grid.x * tile_grid.y);
+	if (num_tiles > 0)
+	{
+		prepareLptTilesCUDA << <(num_tiles + 255) / 256, 256 >> > (
+			num_tiles, imgState.ranges, imgState.tile_keys_unsorted, imgState.tile_ids_unsorted);
+		CHECK_CUDA(, debug);
+		CHECK_CUDA(cub::DeviceRadixSort::SortPairs(
+			imgState.tile_sort_space, imgState.tile_sort_size,
+			imgState.tile_keys_unsorted, imgState.tile_keys_sorted,
+			imgState.tile_ids_unsorted, imgState.sorted_tile_ids,
+			num_tiles), debug);
+	}
+
 	// Let each tile blend its range of Gaussians independently in parallel
 	const float* feature_ptr = colors_precomp != nullptr ? colors_precomp : geomState.rgb;
 	CHECK_CUDA(FORWARD::render(
@@ -464,7 +500,8 @@ int CudaRasterizer::Rasterizer::forward(
 		inside,
 		return_median_depth,
 		use_analytic_normal,
-		geo_only), debug);
+		geo_only,
+		num_tiles > 0 ? imgState.sorted_tile_ids : nullptr), debug);
 
 	return num_rendered;
 }
@@ -551,14 +588,16 @@ int CudaRasterizer::Rasterizer::evaluateTransmittance(
 	char* binning_chunkptr = binningBuffer(binning_chunk_size);
 	BinningState binningState = BinningState::fromChunk(binning_chunkptr, num_rendered);
 
-	duplicateWithKeys << <(P + 255) / 256, 256 >> > (
+	duplicateWithKeysSnug << <(P + 255) / 256, 256 >> > (
 		P,
 		geomState.means2D,
+		geomState.conic_opacity,
 		geomState.depths,
 		geomState.point_offsets,
 		binningState.point_list_keys_unsorted,
 		binningState.point_list_unsorted,
 		geomState.internal_radii,
+		width, height,
 		tile_grid);
 	CHECK_CUDA(, debug)
 
@@ -801,7 +840,8 @@ void CudaRasterizer::Rasterizer::backward(
 		median_depth_densify_grad,
 		use_analytic_normal ? geomState.ray_plane_normals : nullptr,
 		(float3*)dL_dray_plane_normals,
-		use_analytic_normal), debug)
+		use_analytic_normal,
+		(tile_grid.x * tile_grid.y > 0) ? imgState.sorted_tile_ids : nullptr), debug)
 
 	// Take care of the rest of preprocessing. Was the precomputed covariance
 	// given to us or a scales/rot pair? If precomputed, pass that. If not,

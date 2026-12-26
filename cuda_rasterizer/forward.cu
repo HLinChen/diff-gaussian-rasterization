@@ -278,15 +278,20 @@ renderCUDA(
 	float* __restrict__ out_median_valid,
 	float* __restrict__ median_t_buf,
 	float* __restrict__ median_dTdt_buf,
-	const bool* __restrict__ inside_gs)
+	const bool* __restrict__ inside_gs,
+	const uint32_t* __restrict__ sorted_tile_ids)
 {
 	// grid block thread; 一个block对应一个tile，一个thread对应一个pixel
 	// cuda 并行: 一个block处理一个tile，整个屏幕/图片被划分成多个tile。每个block是16x16的
 	// Identify current tile and associated min/max pixel range.
 	auto block = cg::this_thread_block();
 	uint32_t horizontal_blocks = (W + BLOCK_X - 1) / BLOCK_X;											// 水平有多少个block
-	uint32_t block_id = block.group_index().y * horizontal_blocks + block.group_index().x;
-	uint2 pix_min = { block.group_index().x * BLOCK_X, block.group_index().y * BLOCK_Y };				// 这个block/tile 起始的pixel位置
+	uint32_t block_id = (sorted_tile_ids != nullptr)
+		? sorted_tile_ids[block.group_index().x]
+		: (block.group_index().y * horizontal_blocks + block.group_index().x);
+	uint32_t tile_x = block_id % horizontal_blocks;
+	uint32_t tile_y = block_id / horizontal_blocks;
+	uint2 pix_min = { tile_x * BLOCK_X, tile_y * BLOCK_Y };												// 这个block/tile 起始的pixel位置
 	uint2 pix_max = { min(pix_min.x + BLOCK_X, W), min(pix_min.y + BLOCK_Y , H) };						// 这个block/tile 终止的pixel位置
 	uint2 pix = { pix_min.x + block.thread_index().x, pix_min.y + block.thread_index().y };				// 当前thread处理的pixel位置
 	uint32_t pix_id = W * pix.y + pix.x;																// 当前thread处理的pixel的id
@@ -312,7 +317,7 @@ renderCUDA(
 	// Allocate storage for batches of collectively fetched data.
 	__shared__ int collected_id[BLOCK_SIZE];
 	__shared__ float2 collected_xy[BLOCK_SIZE];
-	__shared__ float3 collected_xyz[BLOCK_SIZE];
+	__shared__ float collected_n_dot_x[BLOCK_SIZE];
 	__shared__ float4 collected_conic_opacity[BLOCK_SIZE];
 	__shared__ bool collected_inside[BLOCK_SIZE];
 	__shared__ float4 collected_ray_planes[MEDIAN ? BLOCK_SIZE : 1];
@@ -355,13 +360,24 @@ renderCUDA(
 			int coll_id = point_list[range.x + progress];
 			collected_id[block.thread_rank()] = coll_id;
 			collected_xy[block.thread_rank()] = points_xy_image[coll_id];
-			collected_xyz[block.thread_rank()] = points_xyz_view[coll_id];
 			collected_conic_opacity[block.thread_rank()] = conic_opacity[coll_id];
 			collected_inside[block.thread_rank()] = inside_gs[coll_id];
 			if (MEDIAN)
 				collected_ray_planes[block.thread_rank()] = ray_planes[coll_id];
+			float3 n_geo_tid = { 0.0f, 0.0f, 0.0f };
 			if (ANALYTIC_NORMAL)
-				collected_anormals[block.thread_rank()] = ray_plane_normals[coll_id];
+			{
+				const float3 an = ray_plane_normals[coll_id];
+				collected_anormals[block.thread_rank()] = an;
+				n_geo_tid = (normals != nullptr)
+					? float3{ normals[coll_id * 3], normals[coll_id * 3 + 1], normals[coll_id * 3 + 2] }
+					: an;
+			}
+			else if (normals != nullptr)
+			{
+				n_geo_tid = { normals[coll_id * 3], normals[coll_id * 3 + 1], normals[coll_id * 3 + 2] };
+			}
+			collected_n_dot_x[block.thread_rank()] = (dirs != nullptr) ? dot(n_geo_tid, points_xyz_view[coll_id]) : 0.0f;
 			if (!GEO_ONLY)
 			{
 				for (int ch = 0; ch < CHANNELS; ch++)
@@ -417,10 +433,9 @@ renderCUDA(
 				normal_geo = { normals[gid_j * 3], normals[gid_j * 3 + 1], normals[gid_j * 3 + 2] };
 				normal_out = normal_geo;
 			}
-			float3 xyz = collected_xyz[j];
 			float depth;
 			if (dirs != nullptr) {
-				depth = intersect(xyz, normal_geo, dir_pix);
+				depth = (collected_n_dot_x[j] / dot(normal_geo, dir_pix)) * dir_pix.z;
 			}
 			else {
 				depth = depths[gid_j];
@@ -597,12 +612,17 @@ medianDepthCUDA(
 	float* __restrict__ out_median_depth,
 	float* __restrict__ out_median_valid,
 	float* __restrict__ median_t_buf,
-	float* __restrict__ median_dTdt_buf)
+	float* __restrict__ median_dTdt_buf,
+	const uint32_t* __restrict__ sorted_tile_ids)
 {
 	auto block = cg::this_thread_block();
 	const uint32_t horizontal_blocks = (W + BLOCK_X - 1) / BLOCK_X;
-	const uint32_t block_id = block.group_index().y * horizontal_blocks + block.group_index().x;
-	const uint2 pix_min = { block.group_index().x * BLOCK_X, block.group_index().y * BLOCK_Y };
+	const uint32_t block_id = (sorted_tile_ids != nullptr)
+		? sorted_tile_ids[block.group_index().x]
+		: (block.group_index().y * horizontal_blocks + block.group_index().x);
+	const uint32_t tile_x = block_id % horizontal_blocks;
+	const uint32_t tile_y = block_id / horizontal_blocks;
+	const uint2 pix_min = { tile_x * BLOCK_X, tile_y * BLOCK_Y };
 	const uint2 pix = { pix_min.x + block.thread_index().x, pix_min.y + block.thread_index().y };
 	const uint32_t pix_id = W * pix.y + pix.x;
 	const float2 pixf = { (float)pix.x, (float)pix.y };
@@ -1242,10 +1262,13 @@ void FORWARD::render(
 	const bool* inside,
 	const bool return_median_depth,
 	const bool use_analytic_normal,
-	const bool geo_only)
+	const bool geo_only,
+	const uint32_t* sorted_tile_ids)
 {
+	const dim3 launch_grid = (sorted_tile_ids != nullptr) ? dim3(grid.x * grid.y, 1, 1) : grid;
+
 #define RENDER_CUDA_CALL(MEDIAN_FLAG, ANALYTIC_FLAG, GEO_FLAG)                                      \
-	renderCUDA<NUM_CHANNELS, NUM_OBJECTS, MEDIAN_FLAG, ANALYTIC_FLAG, GEO_FLAG> << <grid, block >> > ( \
+	renderCUDA<NUM_CHANNELS, NUM_OBJECTS, MEDIAN_FLAG, ANALYTIC_FLAG, GEO_FLAG> << <launch_grid, block >> > ( \
 		ranges,                                                            \
 		point_list,                                                        \
 		W, H,                                                              \
@@ -1269,7 +1292,8 @@ void FORWARD::render(
 		out_median_valid,                                                  \
 		median_t,                                                          \
 		median_dTdt,                                                       \
-		inside)
+		inside,                                                            \
+		sorted_tile_ids)
 
 	if (geo_only)
 	{
@@ -1307,7 +1331,7 @@ void FORWARD::render(
 
 	if (return_median_depth)
 	{
-		medianDepthCUDA << <grid, block >> > (
+		medianDepthCUDA << <launch_grid, block >> > (
 			ranges,
 			point_list,
 			W, H,
@@ -1322,7 +1346,8 @@ void FORWARD::render(
 			out_median_depth,
 			out_median_valid,
 			median_t,
-			median_dTdt);
+			median_dTdt,
+			sorted_tile_ids);
 	}
 }
 

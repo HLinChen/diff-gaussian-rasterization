@@ -92,9 +92,23 @@ __global__ void transmittancePreprocessGaussiansCUDA(
 	const float lambda2 = mid - sqrtf(fmaxf(0.1f, mid * mid - det));
 	const float my_radius = ceilf(3.f * sqrtf(fmaxf(lambda1, lambda2)));
 	const float2 point_image = { ndc2Pix(p_proj.x, W), ndc2Pix(p_proj.y, H) };
+	const float4 con_o_val = { conic.x, conic.y, conic.z, opacities[idx] * coef };
 	uint2 rect_min, rect_max;
-	getRect(point_image, my_radius, rect_min, rect_max, grid);
+	float tau_safe;
+	computeAnisoTileRect(point_image, con_o_val, (int)my_radius, grid, rect_min, rect_max, tau_safe);
 	if ((rect_max.x - rect_min.x) * (rect_max.y - rect_min.y) == 0)
+		return;
+
+	uint32_t touched = 0;
+	for (uint32_t ty = rect_min.y; ty < rect_max.y; ty++)
+	{
+		for (uint32_t tx = rect_min.x; tx < rect_max.x; tx++)
+		{
+			if (tileHitsGaussian(point_image, con_o_val, (int)tx, (int)ty, W, H, tau_safe))
+				touched++;
+		}
+	}
+	if (touched == 0)
 		return;
 
 	// INVARIANT #4: the SAME computeRayPlane as forward.cu / backward.cu.
@@ -111,8 +125,8 @@ __global__ void transmittancePreprocessGaussiansCUDA(
 	depths[idx] = p_view.z;
 	points_xy_image[idx] = point_image;
 	radii[idx] = my_radius;
-	conic_opacity[idx] = { conic.x, conic.y, conic.z, opacities[idx] * coef };
-	tiles_touched[idx] = (rect_max.y - rect_min.y) * (rect_max.x - rect_min.x);
+	conic_opacity[idx] = con_o_val;
+	tiles_touched[idx] = touched;
 }
 
 // ---------------------------------------------------------------------------
@@ -277,7 +291,6 @@ transmittanceEvaluateCUDA(
 		if (block_done)
 			break;
 
-		block.sync();
 		const int progress = i * BLOCK_SIZE + block.thread_rank();
 		if (range.x + progress < range.y)
 		{
@@ -299,7 +312,7 @@ transmittanceEvaluateCUDA(
 					continue;
 				const float2 d = { xy.x - point_xy[p].x, xy.y - point_xy[p].y };
 				const float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
-				if (power > 0.0f)
+				if (power > 0.0f || power < -5.542f)
 					continue;
 
 				const float alpha = fminf(0.99f, con_o.w * expf(power));
@@ -317,7 +330,28 @@ transmittanceEvaluateCUDA(
 				const float rsigma = rp.w;
 				// INVARIANTS #1 + #4: point_t is ||p_cam|| and this is the very
 				// same factor the median-depth render uses to solve T(t)=0.5.
-				T_point[p] *= stochasticSolidFactor(point_t[p], t_peak, rsigma, alpha);
+				// Exact FP32 +-6sigma cutoff avoids expf/rsqrtf on ~85% of pairs.
+				if (rsigma <= 0.0f)
+				{
+					if (point_t[p] > t_peak)
+						T_point[p] *= (1.0f - alpha);
+				}
+				else
+				{
+					const float delta = (point_t[p] - t_peak) * rsigma;
+					if (delta <= -MEDIAN_GAUSS_CUTOFF)
+					{
+						// factor == 1.0f
+					}
+					else if (delta >= MEDIAN_GAUSS_CUTOFF)
+					{
+						T_point[p] *= (1.0f - alpha);
+					}
+					else
+					{
+						T_point[p] *= stochasticSolidFactor(point_t[p], t_peak, rsigma, alpha);
+					}
+				}
 				T_gaussian[p] = test_T;
 			}
 			all_done = point_done == point_num_round;

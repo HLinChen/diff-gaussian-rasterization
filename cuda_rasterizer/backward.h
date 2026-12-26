@@ -67,7 +67,8 @@ namespace BACKWARD
 		// --- GGGS analytic ray-plane normal -------------------------------
 		const float3* ray_plane_normals,
 		float3* dL_dray_plane_normals,
-		const bool use_analytic_normal);
+		const bool use_analytic_normal,
+		const uint32_t* sorted_tile_ids = nullptr);
 
 	void preprocess(
 		int P, int D, int M,

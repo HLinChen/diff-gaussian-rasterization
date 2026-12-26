@@ -510,7 +510,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
   torch::Tensor dL_dobjects= torch::zeros({P, NUM_OBJECTS}, means3D.options());
   torch::Tensor dL_dconic = torch::zeros({P, 2, 2}, means3D.options());
   torch::Tensor dL_dopacity = torch::zeros({P, 1}, means3D.options());
-  torch::Tensor dL_dcov3D = torch::zeros({P, 6}, means3D.options());
+  torch::Tensor dL_dcov3D = (cov3D_precomp.numel() > 0)
+      ? torch::zeros({P, 6}, means3D.options()) : torch::empty({0}, means3D.options());
   torch::Tensor dL_dsh = use_split_sh ? torch::empty({0}, means3D.options()) : torch::zeros({P, M, 3}, means3D.options());
   torch::Tensor dL_dsh_dc = use_split_sh ? torch::zeros({P, 1, 3}, means3D.options()) : torch::empty({0}, means3D.options());
   torch::Tensor dL_dsh_rest = (use_split_sh && M_rest > 0) ? torch::zeros({P, M_rest, 3}, means3D.options()) : torch::empty({0}, means3D.options());
@@ -567,7 +568,7 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 	  dL_dobjects.contiguous().data<float>(),
 	  dL_dmeans3D.contiguous().data<float>(),
 	  dL_dxyz_view.contiguous().data<float>(),
-	  dL_dcov3D.contiguous().data<float>(),
+	  dL_dcov3D.numel() > 0 ? dL_dcov3D.contiguous().data<float>() : nullptr,
 	  dL_dsh.numel() > 0 ? dL_dsh.contiguous().data<float>() : nullptr,
 	  dL_dscales.contiguous().data<float>(),
 	  dL_drotations.contiguous().data<float>(),

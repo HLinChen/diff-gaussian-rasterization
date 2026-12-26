@@ -88,7 +88,8 @@ namespace FORWARD
 		const bool* inside,
 		const bool return_median_depth,
 		const bool use_analytic_normal,
-		const bool geo_only = false);
+		const bool geo_only = false,
+		const uint32_t* sorted_tile_ids = nullptr);
 
 	// 
 
