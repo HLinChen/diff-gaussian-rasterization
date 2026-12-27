@@ -142,8 +142,8 @@ def evaluate_transmittance_single_view_with_inside(points, means3D, opacities,
 
 @torch.no_grad()
 def prepare_transmittance_view(means3D, opacities, scales=None, rotations=None,
-                               cov3D_precomp=None, raster_settings=None):
-    """Bin and sort frozen Gaussians ONCE for a camera view so multiple point chunks can reuse it."""
+                               cov3D_precomp=None, raster_settings=None, compact: bool = False):
+    """Bin a frozen camera once. Compact views retain only visible geometry, IDs and tile ranges."""
     scales, rotations, cov3D_precomp = _prepare_transmittance_inputs(
         means3D, scales, rotations, cov3D_precomp, raster_settings)
     num_rendered, geomBuffer, binningBuffer, tileBuffer = _C.prepare_transmittance_view(
@@ -157,18 +157,16 @@ def prepare_transmittance_view(means3D, opacities, scales=None, rotations=None,
         int(raster_settings.image_height),
         int(raster_settings.image_width),
         bool(raster_settings.prefiltered),
-        bool(raster_settings.debug),
+        bool(raster_settings.debug), bool(compact),
     )
     return (int(num_rendered), int(means3D.size(0)), geomBuffer, binningBuffer, tileBuffer, raster_settings)
 
 
-@torch.no_grad()
-def query_transmittance_view(points, prepared_view, early_exit_t=0.0):
-    """Evaluate T(x) on `points` against a view previously binned by `prepare_transmittance_view`."""
+def _prepared_query_args(points, prepared_view, early_exit_t):
     num_rendered, P, geomBuffer, binningBuffer, tileBuffer, rs = prepared_view
     if points.ndimension() != 2 or points.size(1) != 3:
         raise ValueError("points must have dimensions (num_points, 3)")
-    T, inside = _C.query_transmittance_view(
+    return (
         points.contiguous(),
         geomBuffer, binningBuffer, tileBuffer,
         int(P), int(num_rendered),
@@ -179,7 +177,58 @@ def query_transmittance_view(points, prepared_view, early_exit_t=0.0):
         float(early_exit_t),
         bool(rs.debug),
     )
-    return T, inside
+
+
+@torch.no_grad()
+def query_transmittance_view(points, prepared_view, early_exit_t=0.0):
+    """Return (T, inside) for a regular or compact prepared view."""
+    return _C.query_transmittance_view(*_prepared_query_args(points, prepared_view, early_exit_t))
+
+
+@torch.no_grad()
+def query_transmittance_sign_inplace(points, prepared_view, sign_state, iso_level=0.5,
+                                     active_idx=None, early_exit_t=0.0):
+    """Accumulate the maximum sign over views, leaving out-of-frustum points untouched.
+
+    sign_state is a contiguous CUDA uint8 vector (unseen=0, below=1, equal=2, above=3).
+    Pass already-selected points and unique int32/int64 active_idx to scatter back
+    into a larger state vector. Without active_idx, point i updates sign_state[i].
+    """
+    _C.query_transmittance_sign_inplace(
+        *_prepared_query_args(points, prepared_view, early_exit_t), sign_state,
+        float(iso_level), None if active_idx is None else active_idx.contiguous())
+    return sign_state
+
+
+@torch.no_grad()
+def fused_mv_geo_filter(depth_ref, valid_ref, depth_n, alpha_n, valid_n, K_ref_inv,
+                        rel_R, rel_t, K_n, inv_rel_R, inv_rel_t, K_ref, near_plane,
+                        pixel_noise_th, max_rel_depth, alpha_thr, max_samples, seed,
+                        use_device_subsample, world_poses=None):
+    """Filter H x W reference pixels for detached multiview consistency.
+
+    Supply FP32 depth, alpha and camera tensors, bool validity maps and column-vector
+    relative poses. Fold reference alpha, normal, plane and grazing checks into valid_ref.
+    The neighbor uses the reference code's four-tap erosion and align_corners=True.
+    Set max_rel_depth <= 0 to match the cycle mask without an extra depth gate.
+
+    To retain the original FP32 world-space operation order, pass world_poses [2,5,3]
+    with rows [M[0], M[1], M[2], camera_center, t] for reference then neighbor.
+    This mode uses the reference depth cutoff of 1e-4 and direct intrinsic division.
+    Relative mode uses K_ref_inv and depth_ref > near_plane.
+
+    Return (geo_idx, n_geo, err, out_idx, n_actual). Indices are flat int32 and
+    counts are CUDA int32 [1]. geo_idx[:n_geo] is in row-major order. err is H x W
+    with zeros on rejected pixels. With device sampling, out_idx has max_samples
+    slots padded with zero. Pass n_actual as n_actual_dev to both NCC kernels.
+    Without sampling, out_idx and n_actual alias geo_idx and n_geo.
+    """
+    inputs = (depth_ref, valid_ref, depth_n, alpha_n, valid_n, K_ref_inv,
+              rel_R, rel_t, K_n, inv_rel_R, inv_rel_t, K_ref)
+    return _C.fused_mv_geo_filter(
+        *(t.contiguous() for t in inputs), float(near_plane), float(pixel_noise_th),
+        float(max_rel_depth), float(alpha_thr), int(max_samples), int(seed),
+        bool(use_device_subsample), None if world_poses is None else world_poses.contiguous())
 
 
 def rasterize_gaussians(
@@ -205,6 +254,8 @@ def rasterize_gaussians(
     if sh_rest is None:
         sh_rest = torch.Tensor([])
     if raster_settings.f_count == 0:
+        if inside is None:
+            inside = torch.empty(0, dtype=torch.bool, device=means3D.device)
         return _RasterizeGaussians.apply(
             means3D,
             means2D,
@@ -590,6 +641,7 @@ class _RasterizeGaussians(torch.autograd.Function):
             grad_median_depth = torch.Tensor([])
 
         # Restructure args as C++ method expects them
+        need_densify_grad = getattr(raster_settings, "need_densify_grad", True)
         args = (raster_settings.bg,
                 means3D,
                 radii,
@@ -625,7 +677,8 @@ class _RasterizeGaussians(torch.autograd.Function):
                 raster_settings.kernel_size,
                 raster_settings.use_analytic_normal,
                 sh_dc,
-                sh_rest)
+                sh_rest,
+                need_densify_grad)
 
         # Compute gradients for relevant tensors by invoking backward method
         if raster_settings.debug:
@@ -642,7 +695,7 @@ class _RasterizeGaussians(torch.autograd.Function):
         grads = (
             grad_means3D,
             grad_means2D,
-            grad_means2D_densify,
+            grad_means2D_densify if need_densify_grad else None,
             grad_sh if grad_sh.numel() > 0 else None,
             grad_colors_precomp,
             grad_normals_precomp,
@@ -710,6 +763,9 @@ class GaussianRasterizationSettings(NamedTuple):
     # Forward-only geometry-only fast path (skips SH/RGB/normal/semantic blending,
     # keeping exact depth/alpha/median_depth/median_valid for detached neighbor views).
     geo_only : bool = False
+    # Disable after densification to omit the absolute screen-space gradient.
+    # The signed gradient still propagates to means3D.
+    need_densify_grad : bool = True
 
 class GaussianRasterizer(nn.Module):
     def __init__(self, raster_settings):
@@ -779,8 +835,6 @@ class GaussianRasterizer(nn.Module):
             cov3D_precomp = torch.Tensor([])
         if dirs is None:
             dirs = torch.Tensor([])
-        if inside is None:
-            inside = torch.ones(means3D.shape[0], device=means3D.device, dtype=torch.bool)
 
         # Invoke C++/CUDA rasterization routine
         return rasterize_gaussians(

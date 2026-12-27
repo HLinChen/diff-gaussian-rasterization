@@ -75,23 +75,32 @@ namespace FORWARD
 		const float4* ray_planes,
 		// GGGS analytic ray-plane normals; non-null <=> use_analytic_normal.
 		const float3* ray_plane_normals,
-		const float focal_x, const float focal_y,
 		float* final_T,
 		uint32_t* n_contrib,
 		uint32_t* max_contrib,
 		const float* bg_color,
 		float* out_color,
-		float* out_median_depth,
-		float* out_median_valid,
 		float* median_t,
-		float* median_dTdt,
 		const bool* inside,
 		const bool return_median_depth,
 		const bool use_analytic_normal,
 		const bool geo_only = false,
-		const uint32_t* sorted_tile_ids = nullptr);
+		const uint32_t* sorted_tile_ids = nullptr,
+		uint32_t* warp_hit_bmp = nullptr);
 
-	// 
+	bool useFastMedianSolver();
+
+	void medianDepth(
+		const dim3 grid, dim3 block,
+		const uint2* ranges, const uint32_t* point_list,
+		int W, int H, const float2* means2D, const float* dirs,
+		const float4* conic_opacity, const float4* ray_planes,
+		float focal_x, float focal_y, const float* final_T,
+		const uint32_t* n_contrib, const uint32_t* max_contrib,
+		float* out_median_depth, float* out_median_valid,
+		float* median_t, float* median_dTdt,
+		const uint32_t* sorted_tile_ids, bool geo_only,
+		const uint32_t* warp_hit_bmp, uint32_t* warp_med_bwd_bmp);
 
 	void count_gaussian(
 		const dim3 grid, dim3 block,

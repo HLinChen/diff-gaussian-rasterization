@@ -13,6 +13,7 @@
 #include "auxiliary.h"
 #include "config.h"
 #include "ray_plane.h"
+#include "warp_bitmap.h"
 #include <cstdlib>
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
@@ -845,7 +846,9 @@ medianDepthBackwardCUDA(
 	const float kernel_size,
 	const bool median_depth_opacity_grad,
 	const bool median_depth_densify_grad,
-	const uint32_t* __restrict__ sorted_tile_ids)
+	const uint32_t* __restrict__ sorted_tile_ids,
+	const uint32_t* __restrict__ warp_hit_bmp,
+	const uint32_t* __restrict__ warp_med_bwd_bmp)
 {
 	auto block = cg::this_thread_block();
 	const uint32_t horizontal_blocks = (W + BLOCK_X - 1) / BLOCK_X;
@@ -895,12 +898,13 @@ medianDepthBackwardCUDA(
 	const uint2 range = ranges[block_id];
 	const int tile_len = (int)(range.y - range.x);
 	const int m_max = min(tile_len, (int)max_contrib[block_id]);
-	const int m_rounds = (m_max + BLOCK_SIZE - 1) / BLOCK_SIZE;
+	const int m_rounds = ((uint32_t)m_max + BLOCK_SIZE - 1) / BLOCK_SIZE;
 	const uint32_t last_contributor = inside ? n_contrib[pix_id] : 0;
 
-	bool m_done = !m_valid || (last_contributor == 0);
-	int m_toDo = m_max;
-	uint32_t m_contrib = 0;
+	const size_t word_base = (size_t)(range.x >> 5) + block_id;
+	const int warp_id = block.thread_rank() >> 5;
+	const uint32_t warp_end = min((uint32_t)m_max,
+		WarpBitmap::warpReduceMax(m_valid ? last_contributor : 0u));
 
 	const float ddelx_dx = 0.5f * W;
 	const float ddely_dy = 0.5f * H;
@@ -911,11 +915,24 @@ medianDepthBackwardCUDA(
 	__shared__ float4 collected_ray_planes[BLOCK_SIZE];
 	__shared__ float collected_coefs[BLOCK_SIZE];
 
-	for (int i = 0; i < m_rounds; i++, m_toDo -= BLOCK_SIZE)
+	for (int i = 0; i < m_rounds; i++)
 	{
-		if (__syncthreads_count(m_done) == BLOCK_SIZE)
+		const uint32_t g_base = i * BLOCK_SIZE;
+		// Only valid median lanes can request a word. Their prefixes are
+		// bounded by the forward solver's (possibly tighter) tile maximum.
+		if (__syncthreads_and(g_base >= warp_end))
 			break;
-		const int progress = i * BLOCK_SIZE + block.thread_rank();
+		const uint32_t* bitmap = warp_med_bwd_bmp;
+		if (bitmap && g_base >= WarpBitmap::BITMAP_MAX_GAUSSIANS)
+			bitmap = warp_hit_bmp;
+		uint32_t lane_word = 0u;
+		if (bitmap)
+		{
+			lane_word = WarpBitmap::loadWord(bitmap, word_base, warp_id, lane, g_base, warp_end);
+			if (!__syncthreads_or(lane_word != 0u))
+				continue;
+		}
+		const int progress = g_base + block.thread_rank();
 		if (progress < m_max)
 		{
 			const int coll_id = point_list[range.x + progress];
@@ -927,17 +944,14 @@ medianDepthBackwardCUDA(
 		}
 		block.sync();
 
-		const int batch_end = min(BLOCK_SIZE, m_toDo);
-		for (int j = 0; j < batch_end; j++)
+		if (g_base >= warp_end)
+			continue;
+		WarpBitmap::RoundIterator<false> entries(lane_word, 0,
+			bitmap ? -1 : min(BLOCK_SIZE, (int)(warp_end - g_base)));
+		for (int j = entries.next(); j >= 0; j = entries.next())
 		{
-			if (__all_sync(0xffffffffu, m_done))
-				break;
-			const bool active = !m_done;
-			if (active)
-			{
-				m_contrib++;
-				m_done = (m_contrib >= last_contributor);
-			}
+			const uint32_t g_idx = g_base + j;
+			const bool active = m_valid && g_idx < last_contributor;
 
 			bool hit = false;
 			bool in_gauss = false;
@@ -1005,14 +1019,14 @@ medianDepthBackwardCUDA(
 					const float dL_ddely_m = in_gauss ? (dL_dt_peak * rp.y * ddely_dy) : 0.0f;
 					const float s_mx = warpReduceSum(dL_ddelx_m);
 					const float s_my = warpReduceSum(dL_ddely_m);
-					const float s_ax = warpReduceSum(fabsf(dL_ddelx_m));
-					const float s_ay = warpReduceSum(fabsf(dL_ddely_m));
+					const float s_ax = dL_dmean2D_densify ? warpReduceSum(fabsf(dL_ddelx_m)) : 0.0f;
+					const float s_ay = dL_dmean2D_densify ? warpReduceSum(fabsf(dL_ddely_m)) : 0.0f;
 					if (lane == 0)
 					{
 						if (s_mx != 0.0f) atomicAdd(&dL_dmean2D[global_id].x, s_mx);
 						if (s_my != 0.0f) atomicAdd(&dL_dmean2D[global_id].y, s_my);
-						if (s_ax != 0.0f) atomicAdd(&dL_dmean2D_densify[global_id].x, s_ax);
-						if (s_ay != 0.0f) atomicAdd(&dL_dmean2D_densify[global_id].y, s_ay);
+						if (dL_dmean2D_densify && s_ax != 0.0f) atomicAdd(&dL_dmean2D_densify[global_id].x, s_ax);
+						if (dL_dmean2D_densify && s_ay != 0.0f) atomicAdd(&dL_dmean2D_densify[global_id].y, s_ay);
 					}
 				}
 				const float s_rpx = warpReduceSum(in_gauss ? (dL_dt_peak * d.x) : 0.0f);
@@ -1093,7 +1107,8 @@ renderCUDA(
 	// --- GGGS analytic ray-plane normal -----------------------------------
 	const float3* __restrict__ ray_plane_normals,
 	float3* __restrict__ dL_dray_plane_normals,
-	const uint32_t* __restrict__ sorted_tile_ids
+	const uint32_t* __restrict__ sorted_tile_ids,
+	const uint32_t* __restrict__ warp_hit_bmp
 )
 {
 	// We rasterize again. Compute necessary block info.
@@ -1120,9 +1135,9 @@ renderCUDA(
 	// guaranteed occluded for every pixel in the block.
 	const int tile_len = (int)(range.y - range.x);
 	const int max_c = min(tile_len, (int)max_contrib[block_id]);
-	const int rounds = ((max_c + BLOCK_SIZE - 1) / BLOCK_SIZE);
-
-	int toDo = max_c;
+	const int rounds = ((uint32_t)max_c + BLOCK_SIZE - 1) / BLOCK_SIZE;
+	const size_t word_base = (size_t)(range.x >> 5) + block_id;
+	const int warp_id = block.thread_rank() >> 5;
 
 	__shared__ int collected_id[BLOCK_SIZE];
 	__shared__ float2 collected_xy[BLOCK_SIZE];
@@ -1221,16 +1236,28 @@ renderCUDA(
 	// and prevents grazing-angle pro_dot == 0 from producing 0 * inf = NaN.
 	const bool has_depth_grad = inside && ((dL_dpixel_depth != 0.0f) || (NUM_DEPTH2 != 0) || (NUM_DIST != 0));
 
-	// Traverse all Gaussians
-	for (int i = 0; i < rounds; i++, toDo -= BLOCK_SIZE)
+	// Sparse batches share forward's 256-entry boundaries. Only the dense
+	// reference path loads from max_c - 1 backwards into shared memory.
+	for (int r = rounds - 1; r >= 0; --r)
 	{
-		// Load auxiliary data into shared memory, start from the last
-		// contributing entry (`range.x + max_c - 1`) in reverse order.
-		block.sync();
-		const int progress = i * BLOCK_SIZE + block.thread_rank();
-		if (progress < max_c)
+		const int g_base = r * BLOCK_SIZE;
+		const int dense_top = max_c - (rounds - 1 - r) * BLOCK_SIZE;
+		uint32_t lane_word = 0u;
+		if (warp_hit_bmp)
 		{
-			const int coll_id = point_list[range.x + max_c - progress - 1];
+			lane_word = WarpBitmap::loadWord(warp_hit_bmp, word_base, warp_id, lane,
+				g_base, min(max_c, warp_max_c));
+			if (!__syncthreads_or(lane_word != 0u))
+				continue;
+		}
+		else
+			block.sync();
+
+		const int tid = block.thread_rank();
+		const int progress = warp_hit_bmp ? g_base + tid : dense_top - 1 - tid;
+		if ((unsigned)progress < (unsigned)max_c)
+		{
+			const int coll_id = point_list[range.x + progress];
 			collected_id[block.thread_rank()] = coll_id;
 			collected_xy[block.thread_rank()] = points_xy_image[coll_id];
 			collected_conic_opacity[block.thread_rank()] = conic_opacity[coll_id];
@@ -1250,7 +1277,7 @@ renderCUDA(
 				for (int ch = 0; ch < O; ch++)
 					collected_objects[ch * BLOCK_SIZE + block.thread_rank()] = objects[coll_id * O + ch];
 			}
-			collected_inside[block.thread_rank()] = inside_gs[coll_id];
+			collected_inside[block.thread_rank()] = inside_gs == nullptr || inside_gs[coll_id];
 			if constexpr (HAS_KERNEL_SIZE)
 				collected_coefs[block.thread_rank()] = coefs[coll_id];
 			if constexpr (ANALYTIC_NORMAL)
@@ -1265,19 +1292,13 @@ renderCUDA(
 		}
 		block.sync();
 
-		// Skip entire batch for warps whose highest contributing pixel has not yet been reached,
-		// and start directly at the first potentially relevant contributor inside partial batches.
-		const int batch_end = min(BLOCK_SIZE, toDo);
-		const int batch_min_contrib = max_c - i * BLOCK_SIZE - batch_end;
-		if (batch_min_contrib >= warp_max_c)
+		if (warp_hit_bmp && g_base >= warp_max_c)
 			continue;
-		const int j_start = max(0, max_c - i * BLOCK_SIZE - warp_max_c);
-
-		// Warp-uniform traversal over current batch so __ballot_sync and
-		// warpReduceSum execute with full-warp masks and zero divergence UB.
-		for (int j = j_start; j < batch_end; j++)
+		WarpBitmap::RoundIterator<true> entries(lane_word, max(0, dense_top - warp_max_c),
+			warp_hit_bmp ? -1 : min(BLOCK_SIZE, dense_top));
+		for (int j = entries.next(); j >= 0; j = entries.next())
 		{
-			const uint32_t cur_contrib = (uint32_t)(max_c - i * BLOCK_SIZE - j - 1);
+			const uint32_t cur_contrib = warp_hit_bmp ? g_base + j : dense_top - 1 - j;
 			bool hit = inside && (cur_contrib < (uint32_t)last_contributor);
 
 			const float2 xy = collected_xy[j];
@@ -1519,14 +1540,14 @@ renderCUDA(
 			const float g_m2dy = hit ? (dL_dG * dG_ddely * ddely_dy) : 0.0f;
 			const float s_m2dx = warpReduceSum(g_m2dx);
 			const float s_m2dy = warpReduceSum(g_m2dy);
-			const float s_d2dx = warpReduceSum(fabsf(g_m2dx));
-			const float s_d2dy = warpReduceSum(fabsf(g_m2dy));
+			const float s_d2dx = dL_dmean2D_densify ? warpReduceSum(fabsf(g_m2dx)) : 0.0f;
+			const float s_d2dy = dL_dmean2D_densify ? warpReduceSum(fabsf(g_m2dy)) : 0.0f;
 			if (lane == 0)
 			{
 				if (s_m2dx != 0.0f) atomicAdd(&dL_dmean2D[global_id].x, s_m2dx);
 				if (s_m2dy != 0.0f) atomicAdd(&dL_dmean2D[global_id].y, s_m2dy);
-				if (s_d2dx != 0.0f) atomicAdd(&dL_dmean2D_densify[global_id].x, s_d2dx);
-				if (s_d2dy != 0.0f) atomicAdd(&dL_dmean2D_densify[global_id].y, s_d2dy);
+				if (dL_dmean2D_densify && s_d2dx != 0.0f) atomicAdd(&dL_dmean2D_densify[global_id].x, s_d2dx);
+				if (dL_dmean2D_densify && s_d2dy != 0.0f) atomicAdd(&dL_dmean2D_densify[global_id].y, s_d2dy);
 			}
 
 			const float s_cx = warpReduceSum(hit ? (-0.5f * gdx * d.x * dL_dG) : 0.0f);
@@ -1683,7 +1704,9 @@ void BACKWARD::render(
 	const float3* ray_plane_normals,
 	float3* dL_dray_plane_normals,
 	const bool use_analytic_normal,
-	const uint32_t* sorted_tile_ids)
+	const uint32_t* sorted_tile_ids,
+	const uint32_t* warp_hit_bmp,
+	const uint32_t* warp_med_bwd_bmp)
 {
 	const dim3 launch_grid = (sorted_tile_ids != nullptr) ? dim3(grid.x * grid.y, 1, 1) : grid;
 
@@ -1733,7 +1756,7 @@ void BACKWARD::render(
 				kernel_size,
 				median_depth_opacity_grad,
 				median_depth_densify_grad,
-				sorted_tile_ids);
+				sorted_tile_ids, warp_hit_bmp, warp_med_bwd_bmp);
 		}
 		else
 		{
@@ -1761,7 +1784,7 @@ void BACKWARD::render(
 				kernel_size,
 				median_depth_opacity_grad,
 				median_depth_densify_grad,
-				sorted_tile_ids);
+				sorted_tile_ids, warp_hit_bmp, warp_med_bwd_bmp);
 		}
 		cudaEventRecord(ev_med_done, s_med_bwd);
 	}
@@ -1800,7 +1823,7 @@ void BACKWARD::render(
 		kernel_size,                                                                \
 		ray_plane_normals,                                                          \
 		dL_dray_plane_normals,                                                      \
-		sorted_tile_ids)
+		sorted_tile_ids, warp_hit_bmp)
 
 	const bool has_py_normals = (!use_analytic_normal) || (normals != nullptr);
 	const bool has_dirs = (dirs != nullptr);

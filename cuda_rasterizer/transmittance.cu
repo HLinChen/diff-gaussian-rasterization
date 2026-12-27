@@ -15,6 +15,7 @@
 #include <cooperative_groups.h>
 
 namespace cg = cooperative_groups;
+using TRANSMITTANCE::SignUpdate;
 
 // ---------------------------------------------------------------------------
 // Gaussian-side preprocess
@@ -93,25 +94,15 @@ __global__ void transmittancePreprocessGaussiansCUDA(
 	const float mid = 0.5f * (cov.x + cov.z);
 	const float lambda1 = mid + sqrtf(fmaxf(0.1f, mid * mid - det));
 	const float lambda2 = mid - sqrtf(fmaxf(0.1f, mid * mid - det));
-	const float my_radius = ceilf(3.f * sqrtf(fmaxf(lambda1, lambda2)));
+	const float extent = sqrtf(fmaxf(lambda1, lambda2));
+	const float radius = ceilf(3.f * extent);
 	const float2 point_image = { ndc2Pix(p_proj.x, W), ndc2Pix(p_proj.y, H) };
-	const float4 con_o_val = { conic.x, conic.y, conic.z, op_eff };
-	uint2 rect_min, rect_max;
-	float tau_safe;
-	computeAnisoTileRect(point_image, con_o_val, (int)my_radius, grid, rect_min, rect_max, tau_safe);
-	if ((rect_max.x - rect_min.x) * (rect_max.y - rect_min.y) == 0)
+	if (!(radius > 0.f && radius < 0x1p31f && isfinite(point_image.x) && isfinite(point_image.y)))
 		return;
-
-	uint32_t touched = 0;
-	for (uint32_t ty = rect_min.y; ty < rect_max.y; ty++)
-	{
-		for (uint32_t tx = rect_min.x; tx < rect_max.x; tx++)
-		{
-			if (tileHitsGaussian(point_image, con_o_val, (int)tx, (int)ty, W, H, tau_safe))
-				touched++;
-		}
-	}
-	if (touched == 0)
+	const int outer_radius = (int)radius;
+	uint2 rect_min, rect_max;
+	getRect(point_image, outer_radius, rect_min, rect_max, grid);
+	if (rect_min.x >= rect_max.x || rect_min.y >= rect_max.y)
 		return;
 
 	// INVARIANT #4: the SAME computeRayPlane as forward.cu / backward.cu.
@@ -127,9 +118,12 @@ __global__ void transmittancePreprocessGaussiansCUDA(
 	// it only affects the front-to-back early-out, not the transmittance value.
 	depths[idx] = p_view.z;
 	points_xy_image[idx] = point_image;
-	radii[idx] = my_radius;
-	conic_opacity[idx] = con_o_val;
-	tiles_touched[idx] = touched;
+	radii[idx] = outer_radius;
+	conic_opacity[idx] = { conic.x, conic.y, conic.z, op_eff };
+	// The count pass verifies this candidate radius against the full 3-sigma
+	// box before replacing the scratch value with the actual tile count.
+	const float sigma_mult = sqrtf(fmaxf(0.0f, 2.0f * logf(255.0f * op_eff)));
+	tiles_touched[idx] = max(1, (int)ceilf(fminf(radius, sigma_mult * extent)));
 }
 
 // ---------------------------------------------------------------------------
@@ -141,19 +135,18 @@ __global__ void transmittancePreprocessPointsCUDA(
 	const float* viewmatrix,
 	const float* projmatrix,
 	const int W, int H,
-	const float focal_x, float focal_y,
-	const float tan_fovx, float tan_fovy,
 	float2* points2D,
 	float* point_ts,
 	const dim3 grid,
-	uint32_t* tiles_touched,
+	uint32_t* keys, uint32_t* ids,
 	bool prefiltered)
 {
 	auto idx = cg::this_grid().thread_rank();
 	if (idx >= PN)
 		return;
 
-	tiles_touched[idx] = 0;
+	keys[idx] = grid.x * grid.y; // sentinel sorts after all real tiles
+	ids[idx] = idx;
 
 	float3 p_view;
 	if (!in_frustum(idx, points3D, viewmatrix, projmatrix, prefiltered, p_view))
@@ -174,37 +167,19 @@ __global__ void transmittancePreprocessPointsCUDA(
 	// INVARIANT #1: EUCLIDEAN ray parameter, matching ray_plane.z == tc.
 	point_ts[idx] = norm3df(p_view.x, p_view.y, p_view.z);
 	points2D[idx] = point_image;
-	tiles_touched[idx] = 1;
+	const int x = min((int)grid.x - 1, (int)((point_image.x + 0.5f) / BLOCK_X));
+	const int y = min((int)grid.y - 1, (int)((point_image.y + 0.5f) / BLOCK_Y));
+	keys[idx] = y * grid.x + x;
 }
 
-// ---------------------------------------------------------------------------
-// Point-side binning helpers
-// ---------------------------------------------------------------------------
-__global__ void transmittanceCreateWithKeysCUDA(
-	int PN,
-	const float2* points_xy,
-	const uint32_t* offsets,
-	const uint32_t* tiles_touched,
-	uint64_t* keys_unsorted,
-	uint32_t* values_unsorted,
-	const dim3 grid)
+__global__ void pointRangesCUDA(int PN, uint32_t num_tiles, const uint32_t* keys, uint2* ranges)
 {
-	auto idx = cg::this_grid().thread_rank();
-	if (idx >= PN)
-		return;
-
-	if (tiles_touched[idx] > 0)
-	{
-		const uint32_t off = (idx == 0) ? 0 : offsets[idx - 1];
-		const float2 p = points_xy[idx];
-		const int x = min((int)grid.x - 1, max(0, (int)((p.x + 0.5f) / BLOCK_X)));
-		const int y = min((int)grid.y - 1, max(0, (int)((p.y + 0.5f) / BLOCK_Y)));
-
-		uint64_t key = y * grid.x + x;
-		key <<= 32;
-		keys_unsorted[off] = key;
-		values_unsorted[off] = idx;
-	}
+	const int i = blockIdx.x * blockDim.x + threadIdx.x;
+	if (i >= PN) return;
+	const uint32_t tile = keys[i];
+	if (tile >= num_tiles) return;
+	if (i == 0 || keys[i - 1] != tile) ranges[tile].x = i;
+	if (i == PN - 1 || keys[i + 1] != tile) ranges[tile].y = i + 1;
 }
 
 __global__ void transmittanceCountPointBatchesCUDA(int B, const uint2* ranges, uint32_t* tile_rounds)
@@ -238,6 +213,7 @@ __global__ void transmittanceSetBlockIdCUDA(
 template <int SAMPLES_PRE_ROUND>
 __global__ void __launch_bounds__(BLOCK_SIZE)
 transmittanceEvaluateCUDA(
+	const uint32_t* __restrict__ d_num_blocks,
 	const uint32_t* __restrict__ tile_ids,
 	const uint32_t* __restrict__ tile_offsets,
 	const uint2* __restrict__ gaussian_ranges,
@@ -252,8 +228,10 @@ transmittanceEvaluateCUDA(
 	const float4* __restrict__ ray_planes,
 	float* __restrict__ out_transmittance,
 	bool* __restrict__ inside,
-	const float early_exit_t)
+	const float early_exit_t,
+	SignUpdate signs)
 {
+	if (blockIdx.x >= *d_num_blocks) return;
 	auto block = cg::this_thread_block();
 	const uint32_t block_id = block.group_index().x;
 	const int tile_id = tile_ids[block_id];
@@ -383,8 +361,22 @@ transmittanceEvaluateCUDA(
 		{
 			// Every factor is <= 1 analytically; the clamp only absorbs float
 			// rounding in a long product and guarantees T in [0, 1].
-			out_transmittance[point_idx[p]] = fminf(1.f, fmaxf(0.f, T_point[p]));
-			inside[point_idx[p]] = true;
+			const float T = fminf(1.f, fmaxf(0.f, T_point[p]));
+			const uint32_t pid = point_idx[p];
+			if (signs.state)
+			{
+				// Active indices are unique. Invalid points never reach this loop.
+				const int64_t dst = signs.idx64 ? signs.idx64[pid] :
+					(signs.idx32 ? (int64_t)signs.idx32[pid] : (int64_t)pid);
+				if (dst < 0 || dst >= signs.size) continue;
+				const uint8_t value = T > signs.iso ? 3 : (T == signs.iso ? 2 : 1);
+				if (value > signs.state[dst]) signs.state[dst] = value;
+			}
+			else
+			{
+				out_transmittance[pid] = T;
+				inside[pid] = true;
+			}
 		}
 	}
 }
@@ -413,9 +405,9 @@ void TRANSMITTANCE::preprocessGaussians(
 	float4* ray_planes,
 	const dim3 grid,
 	uint32_t* tiles_touched,
-	bool prefiltered)
+	bool prefiltered, cudaStream_t stream)
 {
-	transmittancePreprocessGaussiansCUDA << <(P + 255) / 256, 256 >> > (
+	transmittancePreprocessGaussiansCUDA << <1 + (P - 1) / 256, 256, 0, stream >> > (
 		P, means3D, scales, scale_modifier, rotations, opacities,
 		cov3D_precomp, viewmatrix, projmatrix,
 		W, H, focal_x, focal_y, tan_fovx, tan_fovy,
@@ -424,54 +416,36 @@ void TRANSMITTANCE::preprocessGaussians(
 }
 
 void TRANSMITTANCE::preprocessPoints(
-	int PN,
-	const float* points3D,
-	const float* viewmatrix,
-	const float* projmatrix,
-	const int W, int H,
-	const float focal_x, float focal_y,
-	const float tan_fovx, float tan_fovy,
-	float2* points2D,
-	float* point_ts,
-	const dim3 grid,
-	uint32_t* tiles_touched,
-	bool prefiltered)
+	int PN, const float* points3D, const float* viewmatrix, const float* projmatrix,
+	int W, int H, float2* points2D, float* point_ts, dim3 grid,
+	uint32_t* keys, uint32_t* ids, bool prefiltered, cudaStream_t stream)
 {
-	transmittancePreprocessPointsCUDA << <(PN + 255) / 256, 256 >> > (
-		PN, points3D, viewmatrix, projmatrix,
-		W, H, focal_x, focal_y, tan_fovx, tan_fovy,
-		points2D, point_ts, grid, tiles_touched, prefiltered);
+	transmittancePreprocessPointsCUDA<<<1 + (PN - 1) / 256, 256, 0, stream>>>(
+		PN, points3D, viewmatrix, projmatrix, W, H, points2D, point_ts, grid, keys, ids, prefiltered);
 }
 
-void TRANSMITTANCE::createWithKeys(
-	int PN,
-	const float2* points2D,
-	const uint32_t* offsets,
-	const uint32_t* tiles_touched,
-	uint64_t* keys_unsorted,
-	uint32_t* values_unsorted,
-	const dim3 grid)
+void TRANSMITTANCE::pointRanges(int PN, uint32_t num_tiles, const uint32_t* keys,
+	uint2* ranges, cudaStream_t stream)
 {
-	transmittanceCreateWithKeysCUDA << <(PN + 255) / 256, 256 >> > (
-		PN, points2D, offsets, tiles_touched, keys_unsorted, values_unsorted, grid);
+	pointRangesCUDA<<<1 + (PN - 1) / 256, 256, 0, stream>>>(PN, num_tiles, keys, ranges);
 }
 
-void TRANSMITTANCE::countPointBatches(int B, const uint2* ranges, uint32_t* tile_rounds)
+void TRANSMITTANCE::countPointBatches(int B, const uint2* ranges, uint32_t* tile_rounds, cudaStream_t stream)
 {
-	transmittanceCountPointBatchesCUDA << <(B + 255) / 256, 256 >> > (B, ranges, tile_rounds);
+	transmittanceCountPointBatchesCUDA << <1 + (B - 1) / 256, 256, 0, stream >> > (B, ranges, tile_rounds);
 }
 
 void TRANSMITTANCE::setBlockId(
 	int B,
 	const uint32_t* tile_offsets,
 	const uint32_t* tile_rounds,
-	uint32_t* tile_ids)
+	uint32_t* tile_ids, cudaStream_t stream)
 {
-	transmittanceSetBlockIdCUDA << <(B + 255) / 256, 256 >> > (B, tile_offsets, tile_rounds, tile_ids);
+	transmittanceSetBlockIdCUDA << <1 + (B - 1) / 256, 256, 0, stream >> > (B, tile_offsets, tile_rounds, tile_ids);
 }
 
 void TRANSMITTANCE::evaluate(
-	const int num_duplicated_tiles,
+	int capacity, const uint32_t* d_num_blocks,
 	const uint32_t* tile_ids,
 	const uint32_t* tile_offsets,
 	const uint2* gaussian_ranges,
@@ -486,13 +460,12 @@ void TRANSMITTANCE::evaluate(
 	const float4* ray_planes,
 	float* out_transmittance,
 	bool* inside,
-	const float early_exit_t)
+	float early_exit_t, SignUpdate signs, cudaStream_t stream)
 {
-	if (num_duplicated_tiles <= 0)
-		return;
-	transmittanceEvaluateCUDA<TRANSMITTANCE_SAMPLE_BATCH_SIZE> << <num_duplicated_tiles, BLOCK_SIZE >> > (
+	transmittanceEvaluateCUDA<TRANSMITTANCE_SAMPLE_BATCH_SIZE> <<<capacity, BLOCK_SIZE, 0, stream>>>(
+		d_num_blocks,
 		tile_ids, tile_offsets, gaussian_ranges, point_ranges,
 		gaussian_list, point_list,
 		W, H, points2D, point_ts, gaussians2D, conic_opacity, ray_planes,
-		out_transmittance, inside, early_exit_t);
+		out_transmittance, inside, early_exit_t, signs);
 }

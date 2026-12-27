@@ -29,6 +29,7 @@
 #define CUDA_RASTERIZER_TRANSMITTANCE_H_INCLUDED
 
 #include <cstdint>
+#include "rasterizer.h"
 #include <cuda.h>
 #include "cuda_runtime.h"
 #include "device_launch_parameters.h"
@@ -37,10 +38,6 @@
 
 namespace TRANSMITTANCE
 {
-	// Dedicated Gaussian-side preprocess for the transmittance query.  Produces
-	// the same means2D / conic_opacity / ray_planes / radii / depths / tile
-	// counts as FORWARD::preprocess with kernel_size == 0.0f, but computes no
-	// SH colours, no 3D view positions and no coefs.
 	void preprocessGaussians(
 		int P,
 		const float* means3D,
@@ -62,54 +59,26 @@ namespace TRANSMITTANCE
 		float4* ray_planes,
 		const dim3 grid,
 		uint32_t* tiles_touched,
-		bool prefiltered);
+		bool prefiltered, cudaStream_t stream);
 
-	// Point-side preprocess.  `point_ts` receives ||p_cam|| (INVARIANT #1) and
-	// `tiles_touched` is 0 or 1 (each point belongs to exactly one tile).
 	void preprocessPoints(
-		int PN,
-		const float* points3D,
-		const float* viewmatrix,
-		const float* projmatrix,
-		const int W, int H,
-		const float focal_x, float focal_y,
-		const float tan_fovx, float tan_fovy,
-		float2* points2D,
-		float* point_ts,
-		const dim3 grid,
-		uint32_t* tiles_touched,
-		bool prefiltered);
+		int PN, const float* points3D, const float* viewmatrix, const float* projmatrix,
+		int W, int H, float2* points2D, float* point_ts, dim3 grid,
+		uint32_t* keys, uint32_t* ids, bool prefiltered, cudaStream_t stream);
 
-	// One [ tile | 0 ] key / point index pair per visible point.  The lower 32
-	// bits are zero: points are sorted by tile only (order within a tile is
-	// irrelevant because every point carries its own transmittance product).
-	void createWithKeys(
-		int PN,
-		const float2* points2D,
-		const uint32_t* offsets,
-		const uint32_t* tiles_touched,
-		uint64_t* keys_unsorted,
-		uint32_t* values_unsorted,
-		const dim3 grid);
+	void pointRanges(int PN, uint32_t num_tiles, const uint32_t* keys,
+		uint2* ranges, cudaStream_t stream);
 
-	// Number of duplicated-tile blocks needed to cover each tile's points:
-	// ceil(num_points_in_tile / (BLOCK_SIZE * TRANSMITTANCE_SAMPLE_BATCH_SIZE)).
-	void countPointBatches(
-		int B,
-		const uint2* ranges,
-		uint32_t* tile_rounds);
+	void countPointBatches(int B, const uint2* ranges, uint32_t* tile_rounds, cudaStream_t stream);
 
-	// Expand the prefix sum of tile_rounds into one tile id per block.
 	void setBlockId(
 		int B,
 		const uint32_t* tile_offsets,
 		const uint32_t* tile_rounds,
-		uint32_t* tile_ids);
+		uint32_t* tile_ids, cudaStream_t stream);
 
-	// T(point) for every point inside the frustum; `inside[pid] = true` marks
-	// the entries that were written.  Points outside stay at their initial 0.0.
 	void evaluate(
-		const int num_duplicated_tiles,
+		int capacity, const uint32_t* d_num_blocks,
 		const uint32_t* tile_ids,
 		const uint32_t* tile_offsets,
 		const uint2* gaussian_ranges,
@@ -124,7 +93,8 @@ namespace TRANSMITTANCE
 		const float4* ray_planes,
 		float* out_transmittance,
 		bool* inside,
-		const float early_exit_t = 0.0f);
+		float early_exit_t, SignUpdate signs, cudaStream_t stream);
+
 }
 
 #endif

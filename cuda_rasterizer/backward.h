@@ -68,7 +68,9 @@ namespace BACKWARD
 		const float3* ray_plane_normals,
 		float3* dL_dray_plane_normals,
 		const bool use_analytic_normal,
-		const uint32_t* sorted_tile_ids = nullptr);
+		const uint32_t* sorted_tile_ids = nullptr,
+		const uint32_t* warp_hit_bmp = nullptr,
+		const uint32_t* warp_med_bwd_bmp = nullptr);
 
 	void preprocess(
 		int P, int D, int M,

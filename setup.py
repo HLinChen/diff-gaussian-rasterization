@@ -27,6 +27,7 @@ setup(
             "cuda_rasterizer/transmittance.cu",
             "cuda_rasterizer/filter3d.cu",
             "cuda_rasterizer/fused_ncc.cu",
+            "cuda_rasterizer/fused_mv_geo.cu",
             "cuda_rasterizer/sparse_adam.cu",
             "cuda_rasterizer/fused_ssim.cu",
             "rasterize_points.cu",

@@ -11,6 +11,7 @@
 
 #pragma once
 #include <torch/extension.h>
+#include "cuda_rasterizer/fused_ncc.h"
 #include <cstdio>
 #include <tuple>
 #include <string>
@@ -161,7 +162,8 @@ std::tuple<torch::Tensor, torch::Tensor, torch::Tensor, torch::Tensor, torch::Te
 	const float kernel_size,
 	const bool use_analytic_normal,
 	const torch::Tensor& sh_dc,
-	const torch::Tensor& sh_rest);
+	const torch::Tensor& sh_rest,
+	const bool need_densify_grad = true);
 
 std::tuple<torch::Tensor, torch::Tensor> Compute3DFilterCUDA(
 	const torch::Tensor& xyz,
@@ -169,47 +171,6 @@ std::tuple<torch::Tensor, torch::Tensor> Compute3DFilterCUDA(
 	const torch::Tensor& cam_t,
 	const torch::Tensor& cam_bx,
 	const torch::Tensor& cam_by);
-
-std::tuple<torch::Tensor, torch::Tensor> FusedBilateralNCCForwardCUDA(
-	const torch::Tensor& gray_ref,
-	const torch::Tensor& gray_nei,
-	const torch::Tensor& uv_ref,
-	const torch::Tensor& offsets,
-	const torch::Tensor& K_ref_inv,
-	const torch::Tensor& K_nei,
-	const torch::Tensor& R_rel,
-	const torch::Tensor& t_rel,
-	const torch::Tensor& n_cam_ref,
-	const torch::Tensor& d_plane,
-	const torch::Tensor& w_geo,
-	const torch::Tensor& geo_ok,
-	const int center_idx,
-	const bool bilateral,
-	const float sigma_color,
-	const float ncc_min_corr,
-	const float ncc_min_var,
-	const bool ncc_square,
-	const float eps);
-
-std::tuple<torch::Tensor, torch::Tensor> FusedBilateralNCCBackwardCUDA(
-	const torch::Tensor& gray_ref,
-	const torch::Tensor& gray_nei,
-	const torch::Tensor& uv_ref,
-	const torch::Tensor& offsets,
-	const torch::Tensor& K_ref_inv,
-	const torch::Tensor& K_nei,
-	const torch::Tensor& R_rel,
-	const torch::Tensor& t_rel,
-	const torch::Tensor& n_cam_ref,
-	const torch::Tensor& d_plane,
-	const torch::Tensor& w_geo,
-	const torch::Tensor& valid_mask,
-	const torch::Tensor& dL_dresid,
-	const int center_idx,
-	const bool bilateral,
-	const float sigma_color,
-	const bool ncc_square,
-	const float eps);
 
 void SparseAdamStepCUDA(
 	torch::Tensor& param,
@@ -276,7 +237,8 @@ prepareTransmittanceViewCUDA(
 	const int image_height,
 	const int image_width,
 	const bool prefiltered,
-	const bool debug);
+	const bool debug,
+	const bool compact = false);
 
 std::tuple<torch::Tensor, torch::Tensor>
 queryTransmittanceViewCUDA(
@@ -295,6 +257,26 @@ queryTransmittanceViewCUDA(
 	const bool prefiltered,
 	const float early_exit_t,
 	const bool debug);
+
+void queryTransmittanceSignInplaceCUDA(
+	const torch::Tensor& points3D,
+	const torch::Tensor& geomBuffer,
+	const torch::Tensor& binningBuffer,
+	const torch::Tensor& tileBuffer,
+	const int P,
+	const int num_rendered,
+	const torch::Tensor& viewmatrix,
+	const torch::Tensor& projmatrix,
+	const float tan_fovx,
+	const float tan_fovy,
+	const int image_height,
+	const int image_width,
+	const bool prefiltered,
+	const float early_exit_t,
+	const bool debug,
+	const torch::Tensor& sign_state,
+	const float iso_level,
+	c10::optional<torch::Tensor> active_idx = c10::nullopt);
 
 torch::Tensor markVisible(
 		torch::Tensor& means3D,

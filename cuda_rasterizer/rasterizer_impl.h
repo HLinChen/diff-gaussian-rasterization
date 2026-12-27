@@ -54,7 +54,7 @@ namespace CudaRasterizer
 		// written when `use_analytic_normal` is set.
 		float3* ray_plane_normals;
 
-		static GeometryState fromChunk(char*& chunk, size_t P);
+		static GeometryState fromChunk(char*& chunk, size_t P, bool transmittance = false);
 	};
 
 	struct ImageState
@@ -91,7 +91,12 @@ namespace CudaRasterizer
 		uint32_t* point_list;
 		char* list_sorting_space;
 
-		static BinningState fromChunk(char*& chunk, size_t P);
+		// Only rasterization requests these tails. Other binning users keep
+		// their original allocation and offsets.
+		uint32_t* warp_hit_bmp = nullptr;
+		uint32_t* warp_med_bwd_bmp = nullptr;
+
+		static BinningState fromChunk(char*& chunk, size_t P, size_t bitmap_tiles = 0);
 	};
 
 	// --- appended for the forward-only Marching-Tetrahedra transmittance query
@@ -99,34 +104,27 @@ namespace CudaRasterizer
 	// --- is touched, so the trained render/backward buffers keep their offsets.
 	struct PointState
 	{
-		size_t scan_size;
-		// point_ts[p] = ||p_cam|| (euclidean ray parameter, NOT camera-z).
 		float* point_ts;
 		float2* points2D;
-		char* scanning_space;
-		uint32_t* point_offsets;
-		uint32_t* tiles_touched;
-
-		static PointState fromChunk(char*& chunk, size_t P);
-	};
-
-	struct TransmittanceTileState
-	{
-		size_t scan_size;
-		uint2* gaussian_ranges;
+		uint32_t *keys_in, *keys, *ids_in, *ids;
 		uint2* point_ranges;
-		uint32_t* tile_rounds;
-		uint32_t* tile_offsets;
-		char* scanning_space;
-
-		static TransmittanceTileState fromChunk(char*& chunk, size_t N);
+		uint32_t *tile_rounds, *tile_offsets;
+		static PointState fromChunk(char*& chunk, size_t P, size_t tiles);
 	};
 
-	struct DuplicatedTileState
+	// Pack larger alignments first, so even an odd visible count needs no padding.
+	struct CompactGeometry
 	{
-		uint32_t* tile_id;
+		float4* conic;
+		float4* planes;
+		float2* xy;
 
-		static DuplicatedTileState fromChunk(char*& chunk, size_t N);
+		static CompactGeometry fromBuffer(char* buffer, size_t n)
+		{
+			if (!n) return {};
+			auto conic = reinterpret_cast<float4*>(buffer);
+			return {conic, conic + n, reinterpret_cast<float2*>(conic + 2 * n)};
+		}
 	};
 
 	template<typename T>

@@ -1,4 +1,6 @@
-#include <torch/extension.h>
+#include "fused_ncc.h"
+#include <c10/cuda/CUDAGuard.h>
+#include <c10/cuda/CUDAException.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <cuda_runtime.h>
 #include <cmath>
@@ -137,7 +139,7 @@ __device__ __forceinline__ void initSharedCamera(
 // eliminating local-memory spills and coalescing image fetches within each patch window.
 template<int TP>
 __global__ void fusedBilateralNCCForwardKernel(
-    const int Ns,
+    const int Ns, const int* __restrict__ d_n_actual,
     const int P_in,
     const int center_idx,
     const int H_r, const int W_r,
@@ -163,6 +165,9 @@ __global__ void fusedBilateralNCCForwardKernel(
     float* __restrict__ out_resid,
     uint8_t* __restrict__ out_valid)
 {
+    // Only a uniform block exit is safe before initSharedCamera's barriers.
+    const int n_act = d_n_actual ? min(Ns, *d_n_actual) : Ns;
+    if (static_cast<int>(blockIdx.x * WARPS_PER_BLOCK) >= n_act) return;
     const int P = (TP > 0) ? TP : P_in;
     __shared__ float s_off_u[MAX_PATCH_P];
     __shared__ float s_off_v[MAX_PATCH_P];
@@ -180,7 +185,7 @@ __global__ void fusedBilateralNCCForwardKernel(
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
     const int idx = blockIdx.x * WARPS_PER_BLOCK + warp_id;
-    if (idx >= Ns) return;
+    if (idx >= n_act) return;
 
     if (!geo_ok[idx]) {
         if (lane == 0) {
@@ -329,7 +334,7 @@ __global__ void fusedBilateralNCCForwardKernel(
 // 1-warp-per-patch backward kernel: 0 local-memory stack spills, full coalesced patch sampling.
 template<int TP>
 __global__ void fusedBilateralNCCBackwardKernel(
-    const int Ns,
+    const int Ns, const int* __restrict__ d_n_actual,
     const int P_in,
     const int center_idx,
     const int H_r, const int W_r,
@@ -354,6 +359,9 @@ __global__ void fusedBilateralNCCBackwardKernel(
     float* __restrict__ dL_dn_cam_ref,
     float* __restrict__ dL_dd_plane)
 {
+    // Only a uniform block exit is safe before initSharedCamera's barriers.
+    const int n_act = d_n_actual ? min(Ns, *d_n_actual) : Ns;
+    if (static_cast<int>(blockIdx.x * WARPS_PER_BLOCK) >= n_act) return;
     const int P = (TP > 0) ? TP : P_in;
     __shared__ float s_off_u[MAX_PATCH_P];
     __shared__ float s_off_v[MAX_PATCH_P];
@@ -371,7 +379,7 @@ __global__ void fusedBilateralNCCBackwardKernel(
     const int warp_id = tid >> 5;
     const int lane = tid & 31;
     const int idx = blockIdx.x * WARPS_PER_BLOCK + warp_id;
-    if (idx >= Ns) return;
+    if (idx >= n_act) return;
 
     if (!valid_mask[idx]) return;
     const float g_out = dL_dresid[idx];
@@ -566,6 +574,15 @@ __global__ void fusedBilateralNCCBackwardKernel(
     }
 }
 
+const int* deviceCount(const c10::optional<torch::Tensor>& count, const torch::Tensor& uv)
+{
+    if (!count) return nullptr;
+    TORCH_CHECK(count->device() == uv.device() && count->numel() == 1 &&
+                count->scalar_type() == torch::kInt32,
+                "n_actual_dev must be a single int32 on the patch device");
+    return count->data_ptr<int>();
+}
+
 } // namespace
 
 std::tuple<torch::Tensor, torch::Tensor> FusedBilateralNCCForwardCUDA(
@@ -587,8 +604,11 @@ std::tuple<torch::Tensor, torch::Tensor> FusedBilateralNCCForwardCUDA(
     const float ncc_min_corr,
     const float ncc_min_var,
     const bool ncc_square,
-    const float eps)
+    const float eps,
+    c10::optional<torch::Tensor> n_actual_dev)
 {
+    const c10::cuda::CUDAGuard guard(uv_ref.device());
+    const int* count = deviceCount(n_actual_dev, uv_ref);
     const int Ns = static_cast<int>(uv_ref.size(0));
     const int P = static_cast<int>(offsets.size(0));
     TORCH_CHECK(gray_ref.is_cuda() && gray_nei.is_cuda() && uv_ref.is_cuda() && offsets.is_cuda() &&
@@ -612,12 +632,16 @@ std::tuple<torch::Tensor, torch::Tensor> FusedBilateralNCCForwardCUDA(
     auto out_resid = torch::empty({Ns}, opts_f);
     auto out_valid = torch::empty({Ns}, uv_ref.options().dtype(torch::kUInt8));
 
+    if (count) {
+        out_resid.zero_();
+        out_valid.zero_();
+    }
     if (Ns > 0) {
         const int blocks = (Ns + WARPS_PER_BLOCK - 1) / WARPS_PER_BLOCK;
         auto stream = at::cuda::getCurrentCUDAStream();
 #define LAUNCH_NCC_FWD(TP_VAL) \
         fusedBilateralNCCForwardKernel<TP_VAL><<<blocks, NCC_THREADS, 0, stream>>>( \
-            Ns, P, center_idx, H_r, W_r, H_n, W_n, \
+            Ns, count, P, center_idx, H_r, W_r, H_n, W_n, \
             gray_ref.contiguous().data_ptr<float>(), \
             gray_nei.contiguous().data_ptr<float>(), \
             uv_ref.contiguous().data_ptr<float>(), \
@@ -638,6 +662,7 @@ std::tuple<torch::Tensor, torch::Tensor> FusedBilateralNCCForwardCUDA(
         else if (P == 9)  LAUNCH_NCC_FWD(9);
         else              LAUNCH_NCC_FWD(0);
 #undef LAUNCH_NCC_FWD
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
     return std::make_tuple(out_resid, out_valid);
 }
@@ -660,8 +685,11 @@ std::tuple<torch::Tensor, torch::Tensor> FusedBilateralNCCBackwardCUDA(
     const bool bilateral,
     const float sigma_color,
     const bool ncc_square,
-    const float eps)
+    const float eps,
+    c10::optional<torch::Tensor> n_actual_dev)
 {
+    const c10::cuda::CUDAGuard guard(uv_ref.device());
+    const int* count = deviceCount(n_actual_dev, uv_ref);
     const int Ns = static_cast<int>(uv_ref.size(0));
     const int P = static_cast<int>(offsets.size(0));
     TORCH_CHECK(gray_ref.is_cuda() && gray_nei.is_cuda() && uv_ref.is_cuda() && offsets.is_cuda() &&
@@ -688,7 +716,7 @@ std::tuple<torch::Tensor, torch::Tensor> FusedBilateralNCCBackwardCUDA(
         auto stream = at::cuda::getCurrentCUDAStream();
 #define LAUNCH_NCC_BWD(TP_VAL) \
         fusedBilateralNCCBackwardKernel<TP_VAL><<<blocks, NCC_THREADS, 0, stream>>>( \
-            Ns, P, center_idx, H_r, W_r, H_n, W_n, \
+            Ns, count, P, center_idx, H_r, W_r, H_n, W_n, \
             gray_ref.contiguous().data_ptr<float>(), \
             gray_nei.contiguous().data_ptr<float>(), \
             uv_ref.contiguous().data_ptr<float>(), \
@@ -710,6 +738,7 @@ std::tuple<torch::Tensor, torch::Tensor> FusedBilateralNCCBackwardCUDA(
         else if (P == 9)  LAUNCH_NCC_BWD(9);
         else              LAUNCH_NCC_BWD(0);
 #undef LAUNCH_NCC_BWD
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
     }
     return std::make_tuple(dL_dn, dL_dd);
 }

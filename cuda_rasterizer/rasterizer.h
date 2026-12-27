@@ -12,8 +12,24 @@
 #ifndef CUDA_RASTERIZER_H_INCLUDED
 #define CUDA_RASTERIZER_H_INCLUDED
 
+#include <cstdint>
+#include <cuda_runtime_api.h>
 #include <vector>
 #include <functional>
+
+namespace TRANSMITTANCE
+{
+	// Optional scatter into a global state array. Without an index tensor
+	// query point i owns state[i].
+	struct SignUpdate
+	{
+		uint8_t* state = nullptr;
+		const int32_t* idx32 = nullptr;
+		const int64_t* idx64 = nullptr;
+		int64_t size = 0;
+		float iso = 0.5f;
+	};
+}
 
 namespace CudaRasterizer
 {
@@ -172,7 +188,7 @@ namespace CudaRasterizer
 			const bool prefiltered,
 			float* out_transmittance,
 			bool* inside,
-			bool debug = false);
+			bool debug = false, cudaStream_t stream = nullptr);
 
 		static int prepareTransmittanceView(
 			std::function<char* (size_t)> geometryBuffer,
@@ -190,7 +206,13 @@ namespace CudaRasterizer
 			const float* projmatrix,
 			const float tan_fovx, float tan_fovy,
 			const bool prefiltered,
-			bool debug = false);
+			bool debug = false, cudaStream_t stream = nullptr);
+
+		static int compactTransmittanceView(
+			char* geometry, char* binning, int P, int num_rendered,
+			std::function<char* (size_t)> compactGeometry,
+			std::function<char* (size_t)> compactList,
+			bool debug, cudaStream_t stream);
 
 		static void queryTransmittanceView(
 			char* geom_buffer,
@@ -209,7 +231,8 @@ namespace CudaRasterizer
 			float* out_transmittance,
 			bool* inside,
 			const float early_exit_t = 0.0f,
-			bool debug = false);
+			bool debug = false, cudaStream_t stream = nullptr,
+			int compact_count = -1, TRANSMITTANCE::SignUpdate signs = {});
 
 		static void backward(
 			const int P, int D, int M, int R,
