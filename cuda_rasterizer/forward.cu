@@ -608,6 +608,28 @@ static int getFastExpFlagFwd()
 	return flag;
 }
 
+static int getMedianCompactFlag()
+{
+	static int flag = -1;
+	if (flag < 0)
+	{
+		const char* e = std::getenv("VCR_MEDIAN_COMPACT");
+		flag = (e && e[0] == '1') ? 1 : 0;
+	}
+	return flag;
+}
+
+static int getMedianSolverMode()
+{
+	static int mode = -1;
+	if (mode < 0)
+	{
+		const char* e = std::getenv("VCR_MEDIAN_SOLVER");
+		mode = (e && e[0] >= '0' && e[0] <= '4') ? (e[0] - '0') : 0;
+	}
+	return mode;
+}
+
 static int getMedianSplitIters()
 {
 	static int iters = -1;
@@ -700,11 +722,16 @@ medianDepthCUDA(
 	if (max_contributor > 0 && __syncthreads_count(!in_range) < BLOCK_SIZE)
 	{
 		constexpr float MEDIAN_SLOPE_CUTOFF = 8.0f;
+		constexpr int BITMAP_MAX_GAUSSIANS = 16384;
+		constexpr int BITMAP_WORDS_PER_WARP = BITMAP_MAX_GAUSSIANS / 32; // 512 words = 2 KiB/warp
 		const int tid = (int)block.thread_rank();
+		const int warp_id = tid >> 5;
+		const int lane_id = tid & 31;
 
 		__shared__ float2 collected_xy[BLOCK_SIZE];
 		__shared__ float4 collected_conic_opacity[BLOCK_SIZE];
 		__shared__ float4 collected_ray_planes[BLOCK_SIZE];
+		__shared__ uint32_t s_warp_bitmap[BLOCK_SIZE / 32][BITMAP_WORDS_PER_WARP];
 
 		float T_lo = 1.0f;
 		float T_hi = 1.0f;
@@ -727,19 +754,19 @@ medianDepthCUDA(
 			if (reuse_hi)
 				T_p[MEDIAN_SPLIT] = T_hi;
 
-			bool m_done = !in_range;
 			int m_toDo = (int)max_contributor;
-			uint32_t m_contrib = 0;
 			for (int i = 0; i < m_rounds; i++, m_toDo -= BLOCK_SIZE)
 			{
+				const uint32_t g_base = (uint32_t)(i * BLOCK_SIZE);
 				if (m_rounds > 1)
 				{
-					if (__syncthreads_count(m_done) == BLOCK_SIZE)
+					const bool done_round = (!in_range) || (g_base >= last_contributor);
+					if (__syncthreads_count(done_round) == BLOCK_SIZE)
 						break;
 				}
 				if (it == 0 || m_rounds > 1)
 				{
-					const int progress = i * BLOCK_SIZE + tid;
+					const int progress = (int)g_base + tid;
 					if (progress < (int)max_contributor)
 					{
 						const int coll_id = point_list[range.x + progress];
@@ -750,97 +777,286 @@ medianDepthCUDA(
 					block.sync();
 				}
 
-				for (int j = 0; !m_done && j < min(BLOCK_SIZE, m_toDo); j++)
+				const int limit = min(BLOCK_SIZE, m_toDo);
+				const bool use_bmp_round = (g_base < (uint32_t)BITMAP_MAX_GAUSSIANS);
+
+				if (it == 0 && use_bmp_round)
 				{
-					m_contrib++;
-					m_done = m_contrib >= last_contributor;
-
-					const float2 xy = collected_xy[j];
-					const float2 d = { xy.x - pixf.x, xy.y - pixf.y };
-					const float4 con_o = collected_conic_opacity[j];
-					const float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
-					if (power > 0.0f || power < -5.542f)
-						continue;
-
-					// Bit-exact pre-exp depth rejection: Gaussians strictly behind ts_hi contribute
-					// factor 1.0f across the entire bracket, so skip expensive exp(power) completely.
-					const float4 rp = collected_ray_planes[j];
-					const float t_peak = rp.x * d.x + rp.y * d.y + rp.z;
-					const float rsigma = rp.w;
-					if (rsigma <= 0.0f)
+					// Pass 0: warp-uniform scan over 8x32 chunks; record 1-bit warp union of
+					// 2D-hitting, non-occluded, non-behind-8sigma Gaussians (bit-exact for passes 1..5 & Walk 6).
+					const int n_words = (limit + 31) >> 5;
+					for (int w = 0; w < n_words; w++)
 					{
-						if (ts_hi <= t_peak)
-							continue;
-					}
-					else
-					{
-						if ((ts_hi - t_peak) * rsigma <= -MEDIAN_GAUSS_CUTOFF)
-							continue;
-					}
-
-					const float exp_p = FAST_EXP ? __expf(power) : exp(power);
-					const float alpha = min(0.99f, con_o.w * exp_p);
-					if (alpha < 1.0f / 255.0f)
-						continue;
-
-					const float oma = 1.0f - alpha;
-
-					if (rsigma <= 0.0f)
-					{
-						if (depth_min > t_peak)
+						const int j_base = w << 5;
+						const int j_end = min(32, limit - j_base);
+						uint32_t word_mask = 0u;
+						for (int b = 0; b < j_end; b++)
 						{
-							#pragma unroll
-							for (int s = 0; s <= MEDIAN_SPLIT; s++)
+							const int j = j_base + b;
+							const uint32_t g_idx = g_base + (uint32_t)j;
+							bool hit_bmp = false;
+							if (in_range && g_idx < last_contributor)
 							{
-								if (s >= s_lo && s <= s_hi)
-									T_p[s] *= oma;
+								const float2 xy = collected_xy[j];
+								const float2 d = { xy.x - pixf.x, xy.y - pixf.y };
+								const float4 con_o = collected_conic_opacity[j];
+								const float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
+								if (!(power > 0.0f || power < -5.542f))
+								{
+									const float4 rp = collected_ray_planes[j];
+									const float t_peak = rp.x * d.x + rp.y * d.y + rp.z;
+									const float rsigma = rp.w;
+									const bool behind_8s = (rsigma <= 0.0f)
+										? (ts_hi <= t_peak)
+										: ((ts_hi - t_peak) * rsigma <= -MEDIAN_SLOPE_CUTOFF);
+									if (!behind_8s)
+									{
+										hit_bmp = true;
+										const bool behind_6s = (rsigma > 0.0f)
+											&& ((ts_hi - t_peak) * rsigma <= -MEDIAN_GAUSS_CUTOFF);
+										if (!behind_6s)
+										{
+											const float exp_p = FAST_EXP ? __expf(power) : exp(power);
+											const float alpha = min(0.99f, con_o.w * exp_p);
+											if (alpha >= 1.0f / 255.0f)
+											{
+												const float oma = 1.0f - alpha;
+												if (rsigma <= 0.0f)
+												{
+													if (depth_min > t_peak)
+													{
+														#pragma unroll
+														for (int s = 0; s <= MEDIAN_SPLIT; s++)
+															T_p[s] *= oma;
+													}
+													else
+													{
+														#pragma unroll
+														for (int s = 0; s <= MEDIAN_SPLIT; s++)
+														{
+															const float ts = depth_min + interval * s;
+															if (ts > t_peak)
+																T_p[s] *= oma;
+														}
+													}
+												}
+												else
+												{
+													const float d_lo = (depth_min - t_peak) * rsigma;
+													if (d_lo >= MEDIAN_GAUSS_CUTOFF)
+													{
+														#pragma unroll
+														for (int s = 0; s <= MEDIAN_SPLIT; s++)
+															T_p[s] *= oma;
+													}
+													else
+													{
+														#pragma unroll
+														for (int s = 0; s <= MEDIAN_SPLIT; s++)
+														{
+															const float ts = depth_min + interval * s;
+															const float delta = (ts - t_peak) * rsigma;
+															if (delta <= -MEDIAN_GAUSS_CUTOFF)
+																continue;
+															if (delta >= MEDIAN_GAUSS_CUTOFF)
+															{
+																T_p[s] *= oma;
+																continue;
+															}
+															const float g = FAST_EXP ? __expf(-0.5f * delta * delta) : expf(-0.5f * delta * delta);
+															const float one_minus_gaussian = 1.0f - alpha * g;
+															T_p[s] *= (ts > t_peak ? oma : one_minus_gaussian) * rsqrtf(one_minus_gaussian);
+														}
+													}
+												}
+											}
+										}
+									}
+								}
+							}
+							if (__any_sync(0xffffffffu, hit_bmp))
+								word_mask |= (1u << b);
+						}
+						if (lane_id == 0)
+							s_warp_bitmap[warp_id][i * 8 + w] = word_mask;
+					}
+					if (lane_id == 0)
+					{
+						for (int w = n_words; w < 8; w++)
+							s_warp_bitmap[warp_id][i * 8 + w] = 0u;
+					}
+				}
+				else if (it > 0 && use_bmp_round)
+				{
+					// Passes 1..4: jump strictly over set bits in ascending order via __ffs (bit-exact).
+					if (in_range && g_base < last_contributor)
+					{
+						const int n_words = (limit + 31) >> 5;
+						for (int w = 0; w < n_words; w++)
+						{
+							uint32_t mask = s_warp_bitmap[warp_id][i * 8 + w];
+							while (mask)
+							{
+								const int b = __ffs(mask) - 1;
+								mask &= mask - 1;
+								const int j = (w << 5) | b;
+								if (g_base + (uint32_t)j >= last_contributor)
+									break;
+
+								const float2 xy = collected_xy[j];
+								const float2 d = { xy.x - pixf.x, xy.y - pixf.y };
+								const float4 con_o = collected_conic_opacity[j];
+								const float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
+								if (power > 0.0f || power < -5.542f)
+									continue;
+
+								const float4 rp = collected_ray_planes[j];
+								const float t_peak = rp.x * d.x + rp.y * d.y + rp.z;
+								const float rsigma = rp.w;
+								if (rsigma <= 0.0f)
+								{
+									if (ts_hi <= t_peak)
+										continue;
+								}
+								else
+								{
+									if ((ts_hi - t_peak) * rsigma <= -MEDIAN_GAUSS_CUTOFF)
+										continue;
+								}
+
+								const float exp_p = FAST_EXP ? __expf(power) : exp(power);
+								const float alpha = min(0.99f, con_o.w * exp_p);
+								if (alpha < 1.0f / 255.0f)
+									continue;
+
+								const float oma = 1.0f - alpha;
+								if (rsigma <= 0.0f)
+								{
+									if (depth_min > t_peak)
+									{
+										#pragma unroll
+										for (int s = 0; s <= MEDIAN_SPLIT; s++)
+											if (s >= s_lo && s <= s_hi) T_p[s] *= oma;
+									}
+									else
+									{
+										#pragma unroll
+										for (int s = 0; s <= MEDIAN_SPLIT; s++)
+										{
+											if (s >= s_lo && s <= s_hi)
+											{
+												const float ts = depth_min + interval * s;
+												if (ts > t_peak) T_p[s] *= oma;
+											}
+										}
+									}
+								}
+								else
+								{
+									const float d_lo = (depth_min - t_peak) * rsigma;
+									if (d_lo >= MEDIAN_GAUSS_CUTOFF)
+									{
+										#pragma unroll
+										for (int s = 0; s <= MEDIAN_SPLIT; s++)
+											if (s >= s_lo && s <= s_hi) T_p[s] *= oma;
+									}
+									else
+									{
+										#pragma unroll
+										for (int s = 0; s <= MEDIAN_SPLIT; s++)
+										{
+											if (s < s_lo || s > s_hi) continue;
+											const float ts = depth_min + interval * s;
+											const float delta = (ts - t_peak) * rsigma;
+											if (delta <= -MEDIAN_GAUSS_CUTOFF) continue;
+											if (delta >= MEDIAN_GAUSS_CUTOFF) { T_p[s] *= oma; continue; }
+											const float g = FAST_EXP ? __expf(-0.5f * delta * delta) : expf(-0.5f * delta * delta);
+											const float one_minus_gaussian = 1.0f - alpha * g;
+											T_p[s] *= (ts > t_peak ? oma : one_minus_gaussian) * rsqrtf(one_minus_gaussian);
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+				else
+				{
+					// Uncompressed tail (> 16,384 Gaussians/tile) fallback.
+					for (int j = 0; in_range && j < limit; j++)
+					{
+						if (g_base + (uint32_t)j >= last_contributor)
+							break;
+
+						const float2 xy = collected_xy[j];
+						const float2 d = { xy.x - pixf.x, xy.y - pixf.y };
+						const float4 con_o = collected_conic_opacity[j];
+						const float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
+						if (power > 0.0f || power < -5.542f)
+							continue;
+
+						const float4 rp = collected_ray_planes[j];
+						const float t_peak = rp.x * d.x + rp.y * d.y + rp.z;
+						const float rsigma = rp.w;
+						if (rsigma <= 0.0f)
+						{
+							if (ts_hi <= t_peak) continue;
+						}
+						else
+						{
+							if ((ts_hi - t_peak) * rsigma <= -MEDIAN_GAUSS_CUTOFF) continue;
+						}
+
+						const float exp_p = FAST_EXP ? __expf(power) : exp(power);
+						const float alpha = min(0.99f, con_o.w * exp_p);
+						if (alpha < 1.0f / 255.0f)
+							continue;
+
+						const float oma = 1.0f - alpha;
+						if (rsigma <= 0.0f)
+						{
+							if (depth_min > t_peak)
+							{
+								#pragma unroll
+								for (int s = 0; s <= MEDIAN_SPLIT; s++)
+									if (s >= s_lo && s <= s_hi) T_p[s] *= oma;
+							}
+							else
+							{
+								#pragma unroll
+								for (int s = 0; s <= MEDIAN_SPLIT; s++)
+								{
+									if (s >= s_lo && s <= s_hi)
+									{
+										const float ts = depth_min + interval * s;
+										if (ts > t_peak) T_p[s] *= oma;
+									}
+								}
 							}
 						}
 						else
 						{
-							#pragma unroll
-							for (int s = 0; s <= MEDIAN_SPLIT; s++)
+							const float d_lo = (depth_min - t_peak) * rsigma;
+							if (d_lo >= MEDIAN_GAUSS_CUTOFF)
 							{
-								if (s >= s_lo && s <= s_hi)
+								#pragma unroll
+								for (int s = 0; s <= MEDIAN_SPLIT; s++)
+									if (s >= s_lo && s <= s_hi) T_p[s] *= oma;
+							}
+							else
+							{
+								#pragma unroll
+								for (int s = 0; s <= MEDIAN_SPLIT; s++)
 								{
+									if (s < s_lo || s > s_hi) continue;
 									const float ts = depth_min + interval * s;
-									if (ts > t_peak)
-										T_p[s] *= oma;
+									const float delta = (ts - t_peak) * rsigma;
+									if (delta <= -MEDIAN_GAUSS_CUTOFF) continue;
+									if (delta >= MEDIAN_GAUSS_CUTOFF) { T_p[s] *= oma; continue; }
+									const float g = FAST_EXP ? __expf(-0.5f * delta * delta) : expf(-0.5f * delta * delta);
+									const float one_minus_gaussian = 1.0f - alpha * g;
+									T_p[s] *= (ts > t_peak ? oma : one_minus_gaussian) * rsqrtf(one_minus_gaussian);
 								}
-							}
-						}
-					}
-					else
-					{
-						const float d_lo = (depth_min - t_peak) * rsigma;
-						if (d_lo >= MEDIAN_GAUSS_CUTOFF)
-						{
-							#pragma unroll
-							for (int s = 0; s <= MEDIAN_SPLIT; s++)
-							{
-								if (s >= s_lo && s <= s_hi)
-									T_p[s] *= oma;
-							}
-						}
-						else
-						{
-							#pragma unroll
-							for (int s = 0; s <= MEDIAN_SPLIT; s++)
-							{
-								if (s < s_lo || s > s_hi)
-									continue;
-								const float ts = depth_min + interval * s;
-								const float delta = (ts - t_peak) * rsigma;
-								if (delta <= -MEDIAN_GAUSS_CUTOFF)
-									continue;
-								if (delta >= MEDIAN_GAUSS_CUTOFF)
-								{
-									T_p[s] *= oma;
-									continue;
-								}
-								const float g = FAST_EXP ? __expf(-0.5f * delta * delta) : expf(-0.5f * delta * delta);
-								const float one_minus_gaussian = 1.0f - alpha * g;
-								T_p[s] *= (ts > t_peak ? oma : one_minus_gaussian) * rsqrtf(one_minus_gaussian);
 							}
 						}
 					}
@@ -849,6 +1065,7 @@ medianDepthCUDA(
 
 			if (it == 0)
 			{
+				__syncwarp();
 				in_range = in_range && (T_p[0] >= 0.5f) && (T_p[MEDIAN_SPLIT] <= 0.5f);
 			}
 
@@ -874,8 +1091,590 @@ medianDepthCUDA(
 		const float w_max = (denom > 0.0f) ? __saturatef((T_lo - 0.5f) / denom) : 0.0f;
 		t_med = in_range ? (w_max * depth_max + (1.0f - w_max) * depth_min) : 0.0f;
 
-		// Analytic transmittance slope at t_med (with 8-sigma cutoff, < 2.5e-13 relative error)
+		// Analytic transmittance slope at t_med (bitmap-accelerated, bit-exact)
 		{
+			int m_toDo = (int)max_contributor;
+			for (int i = 0; i < m_rounds; i++, m_toDo -= BLOCK_SIZE)
+			{
+				const uint32_t g_base = (uint32_t)(i * BLOCK_SIZE);
+				if (m_rounds > 1)
+				{
+					const bool done_round = (!in_range) || (g_base >= last_contributor);
+					if (__syncthreads_count(done_round) == BLOCK_SIZE)
+						break;
+					const int progress = (int)g_base + tid;
+					if (progress < (int)max_contributor)
+					{
+						const int coll_id = point_list[range.x + progress];
+						collected_xy[tid] = points_xy_image[coll_id];
+						collected_conic_opacity[tid] = conic_opacity[coll_id];
+						collected_ray_planes[tid] = ray_planes[coll_id];
+					}
+					block.sync();
+				}
+
+				const int limit = min(BLOCK_SIZE, m_toDo);
+				if (g_base < (uint32_t)BITMAP_MAX_GAUSSIANS)
+				{
+					if (in_range && g_base < last_contributor)
+					{
+						const int n_words = (limit + 31) >> 5;
+						for (int w = 0; w < n_words; w++)
+						{
+							uint32_t mask = s_warp_bitmap[warp_id][i * 8 + w];
+							while (mask)
+							{
+								const int b = __ffs(mask) - 1;
+								mask &= mask - 1;
+								const int j = (w << 5) | b;
+								if (g_base + (uint32_t)j >= last_contributor)
+									break;
+
+								const float2 xy = collected_xy[j];
+								const float2 d = { xy.x - pixf.x, xy.y - pixf.y };
+								const float4 con_o = collected_conic_opacity[j];
+								const float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
+								if (power > 0.0f || power < -5.542f)
+									continue;
+
+								const float4 rp = collected_ray_planes[j];
+								const float rsigma = rp.w;
+								if (rsigma <= 0.0f)
+									continue;
+								const float t_peak = rp.x * d.x + rp.y * d.y + rp.z;
+								const float t_delta = (t_med - t_peak) * rsigma;
+								const float abs_delta = fabsf(t_delta);
+								if (abs_delta >= MEDIAN_SLOPE_CUTOFF)
+									continue;
+
+								const float exp_p = FAST_EXP ? __expf(power) : exp(power);
+								const float alpha = min(0.99f, con_o.w * exp_p);
+								if (alpha < 1.0f / 255.0f)
+									continue;
+
+								const float Gt = alpha * (FAST_EXP ? __expf(-0.5f * t_delta * t_delta) : expf(-0.5f * t_delta * t_delta));
+								dTdt += -0.25f * Gt / (1.0f - Gt) * abs_delta * rsigma;
+							}
+						}
+					}
+				}
+				else
+				{
+					for (int j = 0; in_range && j < limit; j++)
+					{
+						if (g_base + (uint32_t)j >= last_contributor)
+							break;
+
+						const float2 xy = collected_xy[j];
+						const float2 d = { xy.x - pixf.x, xy.y - pixf.y };
+						const float4 con_o = collected_conic_opacity[j];
+						const float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
+						if (power > 0.0f || power < -5.542f)
+							continue;
+
+						const float4 rp = collected_ray_planes[j];
+						const float rsigma = rp.w;
+						if (rsigma <= 0.0f)
+							continue;
+						const float t_peak = rp.x * d.x + rp.y * d.y + rp.z;
+						const float t_delta = (t_med - t_peak) * rsigma;
+						const float abs_delta = fabsf(t_delta);
+						if (abs_delta >= MEDIAN_SLOPE_CUTOFF)
+							continue;
+
+						const float exp_p = FAST_EXP ? __expf(power) : exp(power);
+						const float alpha = min(0.99f, con_o.w * exp_p);
+						if (alpha < 1.0f / 255.0f)
+							continue;
+
+						const float Gt = alpha * (FAST_EXP ? __expf(-0.5f * t_delta * t_delta) : expf(-0.5f * t_delta * t_delta));
+						dTdt += -0.25f * Gt / (1.0f - Gt) * abs_delta * rsigma;
+					}
+				}
+			}
+		}
+
+		median_ok = in_range && (t_med > 0.0f) && (-dTdt > MEDIAN_MIN_SLOPE);
+		if (!median_ok)
+		{
+			t_med = 0.0f;
+			dTdt = 0.0f;
+		}
+	}
+
+	if (inside)
+	{
+		out_median_depth[pix_id] = median_ok ? (t_med * dir_z_cam) : 0.0f;
+		out_median_valid[pix_id] = median_ok ? 1.0f : 0.0f;
+		median_t_buf[pix_id] = t_med;
+		median_dTdt_buf[pix_id] = dTdt;
+	}
+}
+
+
+// ---------------------------------------------------------------------------
+// Direction 2 (gated: VCR_MEDIAN_COMPACT=1): Block-level progressive active-list
+// compaction (s_active_pos) + per-pixel permanent foreground accumulation (T_front_perm).
+// ---------------------------------------------------------------------------
+template <bool FAST_EXP>
+__global__ void __launch_bounds__(BLOCK_X * BLOCK_Y)
+medianDepthCompactCUDA(
+	const uint2* __restrict__ ranges,
+	const uint32_t* __restrict__ point_list,
+	int W, int H,
+	const float2* __restrict__ points_xy_image,
+	const float* __restrict__ dirs,
+	const float4* __restrict__ conic_opacity,
+	const float4* __restrict__ ray_planes,
+	const float focal_x, const float focal_y,
+	const float* __restrict__ final_T,
+	const uint32_t* __restrict__ n_contrib,
+	const uint32_t* __restrict__ max_contrib,
+	float* __restrict__ out_median_depth,
+	float* __restrict__ out_median_valid,
+	float* __restrict__ median_t_buf,
+	float* __restrict__ median_dTdt_buf,
+	const uint32_t* __restrict__ sorted_tile_ids,
+	const int median_split_iters)
+{
+	auto block = cg::this_thread_block();
+	const uint32_t horizontal_blocks = (W + BLOCK_X - 1) / BLOCK_X;
+	const uint32_t block_id = (sorted_tile_ids != nullptr)
+		? sorted_tile_ids[block.group_index().x]
+		: (block.group_index().y * horizontal_blocks + block.group_index().x);
+	const uint32_t tile_x = block_id % horizontal_blocks;
+	const uint32_t tile_y = block_id / horizontal_blocks;
+	const uint2 pix = { tile_x * BLOCK_X + block.thread_index().x, tile_y * BLOCK_Y + block.thread_index().y };
+	const uint32_t pix_id = W * pix.y + pix.x;
+	const float2 pixf = { (float)pix.x, (float)pix.y };
+	const bool inside = pix.x < W && pix.y < H;
+
+	float dir_z_cam = 1.0f;
+	if (dirs != nullptr && inside)
+	{
+		const float dx = dirs[pix_id];
+		const float dy = dirs[H * W + pix_id];
+		const float dz = dirs[2 * H * W + pix_id];
+		dir_z_cam = dz * rnorm3df(dx, dy, dz);
+	}
+	else
+	{
+		const float2 pixnf = {
+			(pixf.x - (float)(W - 1) * 0.5f) / focal_x,
+			(pixf.y - (float)(H - 1) * 0.5f) / focal_y };
+		dir_z_cam = rnorm3df(pixnf.x, pixnf.y, 1.0f);
+	}
+
+	const uint2 range = ranges[block_id];
+	const float T = inside ? final_T[pix_id] : 1.0f;
+	const uint32_t last_contributor = inside ? n_contrib[pix_id] : 0;
+	const float mDepthinit = inside ? median_t_buf[pix_id] : 0.0f;
+
+	float depth_min = fmaxf(mDepthinit - MEDIAN_SAMPLE_RANGE, 0.f);
+	float depth_max = fmaxf(mDepthinit + MEDIAN_SAMPLE_RANGE, 0.f);
+	bool in_range = inside && (T <= MEDIAN_MIN_TRANSMITTANCE) && (last_contributor > 0);
+
+	__shared__ uint32_t s_max_last;
+	if (block.thread_rank() == 0) s_max_last = 0;
+	block.sync();
+	const uint32_t w_max_last = __reduce_max_sync(0xffffffffu, in_range ? last_contributor : 0u);
+	if ((block.thread_rank() & 31) == 0) atomicMax(&s_max_last, w_max_last);
+	block.sync();
+	const uint32_t max_contributor = min((uint32_t)(range.y - range.x), min(max_contrib[block_id], s_max_last));
+
+	float t_med = 0.0f;
+	float dTdt = 0.0f;
+	bool median_ok = false;
+
+	if (max_contributor > 0 && __syncthreads_count(!in_range) < BLOCK_SIZE)
+	{
+		constexpr float MEDIAN_SLOPE_CUTOFF = 8.0f;
+		constexpr int MAX_COMPACT = 2048;
+		const int tid = (int)block.thread_rank();
+		const int warp_id = tid >> 5;
+		const int lane_id = tid & 31;
+
+		__shared__ float2 collected_xy[BLOCK_SIZE];
+		__shared__ float4 collected_conic_opacity[BLOCK_SIZE];
+		__shared__ float4 collected_ray_planes[BLOCK_SIZE];
+		__shared__ uint16_t s_active_a[MAX_COMPACT];
+		__shared__ uint16_t s_active_b[MAX_COMPACT];
+		__shared__ uint32_t s_keep_mask[8];
+		__shared__ int s_next_count;
+
+		const bool use_compact = (max_contributor <= (uint32_t)MAX_COMPACT);
+		int cur_len = (int)max_contributor;
+		bool use_a = true;
+		float T_front_perm = 1.0f;
+		float T_lo = 1.0f;
+		float T_hi = 1.0f;
+		float T_p[MEDIAN_SPLIT + 1];
+
+		for (int it = 0; it < median_split_iters; it++)
+		{
+			const float interval = (depth_max - depth_min) * (1.0f / (float)MEDIAN_SPLIT);
+			const float ts_hi = depth_min + interval * (float)MEDIAN_SPLIT;
+			const bool reuse_lo = (it > 0);
+			const bool reuse_hi = (it > 0) && (ts_hi == depth_max);
+			const int s_lo = reuse_lo ? 1 : 0;
+			const int s_hi = reuse_hi ? (MEDIAN_SPLIT - 1) : MEDIAN_SPLIT;
+
+			#pragma unroll
+			for (int s = 0; s <= MEDIAN_SPLIT; s++)
+				T_p[s] = T_front_perm;
+			if (reuse_lo) T_p[0] = T_lo;
+			if (reuse_hi) T_p[MEDIAN_SPLIT] = T_hi;
+
+			if (use_compact && tid == 0)
+				s_next_count = 0;
+			if (use_compact)
+				block.sync();
+
+			const int n_rounds = (cur_len + BLOCK_SIZE - 1) / BLOCK_SIZE;
+			uint16_t* src_list = use_a ? s_active_a : s_active_b;
+			uint16_t* dst_list = use_a ? s_active_b : s_active_a;
+
+			int m_toDo = cur_len;
+			for (int i = 0; i < n_rounds; i++, m_toDo -= BLOCK_SIZE)
+			{
+				const int progress = i * BLOCK_SIZE + tid;
+				uint32_t my_gidx = 0;
+				if (progress < cur_len)
+				{
+					my_gidx = (it == 0 || !use_compact) ? (uint32_t)progress : (uint32_t)src_list[progress];
+					const int coll_id = point_list[range.x + my_gidx];
+					collected_xy[tid] = points_xy_image[coll_id];
+					collected_conic_opacity[tid] = conic_opacity[coll_id];
+					collected_ray_planes[tid] = ray_planes[coll_id];
+				}
+				if (use_compact && tid < 8)
+					s_keep_mask[tid] = 0u;
+				block.sync();
+
+				const int limit = min(BLOCK_SIZE, m_toDo);
+				for (int j = 0; j < limit; j++)
+				{
+					const uint32_t g_idx = (it == 0 || !use_compact)
+						? (uint32_t)(i * BLOCK_SIZE + j)
+						: (uint32_t)src_list[i * BLOCK_SIZE + j];
+					bool need_later = false;
+					if (in_range && g_idx < last_contributor)
+					{
+						const float2 xy = collected_xy[j];
+						const float2 d = { xy.x - pixf.x, xy.y - pixf.y };
+						const float4 con_o = collected_conic_opacity[j];
+						const float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
+						if (!(power > 0.0f || power < -5.542f))
+						{
+							const float4 rp = collected_ray_planes[j];
+							const float t_peak = rp.x * d.x + rp.y * d.y + rp.z;
+							const float rsigma = rp.w;
+							const bool behind_8s = (rsigma <= 0.0f)
+								? (ts_hi <= t_peak)
+								: ((ts_hi - t_peak) * rsigma <= -MEDIAN_SLOPE_CUTOFF);
+							if (!behind_8s)
+							{
+								const float exp_p = FAST_EXP ? __expf(power) : exp(power);
+								const float alpha = min(0.99f, con_o.w * exp_p);
+								if (alpha >= 1.0f / 255.0f)
+								{
+									const float oma = 1.0f - alpha;
+									const bool front_8s = (rsigma <= 0.0f)
+										? (depth_min > t_peak)
+										: ((depth_min - t_peak) * rsigma >= MEDIAN_SLOPE_CUTOFF);
+									if (use_compact && front_8s)
+									{
+										// Strictly in front of depth_min by >= 8 sigma: permanent foreground!
+										// Zero slope contribution and constant factor (1-alpha) for all future passes.
+										T_front_perm *= oma;
+										#pragma unroll
+										for (int s = 0; s <= MEDIAN_SPLIT; s++)
+											if (s >= s_lo && s <= s_hi) T_p[s] *= oma;
+									}
+									else
+									{
+										need_later = true;
+										const bool behind_6s = (rsigma > 0.0f)
+											&& ((ts_hi - t_peak) * rsigma <= -MEDIAN_GAUSS_CUTOFF);
+										if (!behind_6s)
+										{
+											if (rsigma <= 0.0f)
+											{
+												#pragma unroll
+												for (int s = 0; s <= MEDIAN_SPLIT; s++)
+												{
+													if (s >= s_lo && s <= s_hi)
+													{
+														const float ts = depth_min + interval * s;
+														if (ts > t_peak) T_p[s] *= oma;
+													}
+												}
+											}
+											else
+											{
+												const float d_lo = (depth_min - t_peak) * rsigma;
+												if (d_lo >= MEDIAN_GAUSS_CUTOFF)
+												{
+													#pragma unroll
+													for (int s = 0; s <= MEDIAN_SPLIT; s++)
+														if (s >= s_lo && s <= s_hi) T_p[s] *= oma;
+												}
+												else
+												{
+													#pragma unroll
+													for (int s = 0; s <= MEDIAN_SPLIT; s++)
+													{
+														if (s < s_lo || s > s_hi) continue;
+														const float ts = depth_min + interval * s;
+														const float delta = (ts - t_peak) * rsigma;
+														if (delta <= -MEDIAN_GAUSS_CUTOFF) continue;
+														if (delta >= MEDIAN_GAUSS_CUTOFF) { T_p[s] *= oma; continue; }
+														const float g = FAST_EXP ? __expf(-0.5f * delta * delta) : expf(-0.5f * delta * delta);
+														const float omg = 1.0f - alpha * g;
+														T_p[s] *= (ts > t_peak ? oma : omg) * rsqrtf(omg);
+													}
+												}
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+					if (use_compact && __any_sync(0xffffffffu, need_later) && lane_id == 0)
+						atomicOr(&s_keep_mask[j >> 5], 1u << (j & 31));
+				}
+
+				if (use_compact)
+				{
+					block.sync();
+					// Compact surviving Gaussians from this round into dst_list (order preserved via single warp)
+					if (warp_id == 0)
+					{
+						for (int w = 0; w < 8; w++)
+						{
+							const uint32_t m = s_keep_mask[w];
+							if (!m) continue;
+							const int j = (w << 5) | lane_id;
+							const bool keep = (j < limit) && ((m >> lane_id) & 1u);
+							const uint32_t ballot = __ballot_sync(0xffffffffu, keep);
+							const int off = __popc(ballot & ((1u << lane_id) - 1u));
+							const int base = s_next_count;
+							if (keep)
+							{
+								const uint16_t orig = (it == 0)
+									? (uint16_t)(i * BLOCK_SIZE + j)
+									: src_list[i * BLOCK_SIZE + j];
+								dst_list[base + off] = orig;
+							}
+							if (lane_id == 0)
+								s_next_count = base + __popc(ballot);
+							__syncwarp();
+						}
+					}
+					block.sync();
+				}
+			}
+
+			if (use_compact)
+			{
+				cur_len = s_next_count;
+				use_a = !use_a;
+			}
+			if (it == 0)
+				in_range = in_range && (T_p[0] >= 0.5f) && (T_p[MEDIAN_SPLIT] <= 0.5f);
+
+			int start_id = 0;
+			T_lo = T_p[0];
+			T_hi = T_p[1];
+			#pragma unroll
+			for (int p = 1; p < MEDIAN_SPLIT; p++)
+			{
+				const bool take = (T_p[p] >= 0.5f);
+				T_lo = take ? T_p[p] : T_lo;
+				T_hi = take ? T_p[p + 1] : T_hi;
+				start_id = take ? p : start_id;
+			}
+			depth_min = depth_min + (float)start_id * interval;
+			depth_max = depth_min + interval;
+		}
+
+		const float denom = T_lo - T_hi;
+		const float w_max = (denom > 0.0f) ? __saturatef((T_lo - 0.5f) / denom) : 0.0f;
+		t_med = in_range ? (w_max * depth_max + (1.0f - w_max) * depth_min) : 0.0f;
+
+		// Walk 6 over compacted active list only!
+		{
+			uint16_t* src_list = use_a ? s_active_a : s_active_b;
+			const int n_rounds = (cur_len + BLOCK_SIZE - 1) / BLOCK_SIZE;
+			int m_toDo = cur_len;
+			for (int i = 0; i < n_rounds; i++, m_toDo -= BLOCK_SIZE)
+			{
+				const int progress = i * BLOCK_SIZE + tid;
+				if (progress < cur_len)
+				{
+					const uint32_t g_idx = use_compact ? (uint32_t)src_list[progress] : (uint32_t)progress;
+					const int coll_id = point_list[range.x + g_idx];
+					collected_xy[tid] = points_xy_image[coll_id];
+					collected_conic_opacity[tid] = conic_opacity[coll_id];
+					collected_ray_planes[tid] = ray_planes[coll_id];
+				}
+				block.sync();
+				const int limit = min(BLOCK_SIZE, m_toDo);
+				for (int j = 0; in_range && j < limit; j++)
+				{
+					const uint32_t g_idx = use_compact
+						? (uint32_t)src_list[i * BLOCK_SIZE + j]
+						: (uint32_t)(i * BLOCK_SIZE + j);
+					if (g_idx >= last_contributor) continue;
+					const float2 xy = collected_xy[j];
+					const float2 d = { xy.x - pixf.x, xy.y - pixf.y };
+					const float4 con_o = collected_conic_opacity[j];
+					const float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
+					if (power > 0.0f || power < -5.542f) continue;
+					const float4 rp = collected_ray_planes[j];
+					const float rsigma = rp.w;
+					if (rsigma <= 0.0f) continue;
+					const float t_peak = rp.x * d.x + rp.y * d.y + rp.z;
+					const float t_delta = (t_med - t_peak) * rsigma;
+					const float abs_delta = fabsf(t_delta);
+					if (abs_delta >= MEDIAN_SLOPE_CUTOFF) continue;
+					const float exp_p = FAST_EXP ? __expf(power) : exp(power);
+					const float alpha = min(0.99f, con_o.w * exp_p);
+					if (alpha < 1.0f / 255.0f) continue;
+					const float Gt = alpha * (FAST_EXP ? __expf(-0.5f * t_delta * t_delta) : expf(-0.5f * t_delta * t_delta));
+					dTdt += -0.25f * Gt / (1.0f - Gt) * abs_delta * rsigma;
+				}
+			}
+		}
+
+		median_ok = in_range && (t_med > 0.0f) && (-dTdt > MEDIAN_MIN_SLOPE);
+		if (!median_ok) { t_med = 0.0f; dTdt = 0.0f; }
+	}
+
+	if (inside)
+	{
+		out_median_depth[pix_id] = median_ok ? (t_med * dir_z_cam) : 0.0f;
+		out_median_valid[pix_id] = median_ok ? 1.0f : 0.0f;
+		median_t_buf[pix_id] = t_med;
+		median_dTdt_buf[pix_id] = dTdt;
+	}
+}
+
+
+// ---------------------------------------------------------------------------
+// Direction 3 (gated: VCR_MEDIAN_SOLVER=1|2): 3-Walk Cached Hybrid Solver
+// (GPT+CC consensus: Walks 0-2 narrow bracket 64x and cache <= 12 straddling
+// Gaussians per pixel in 36 KiB transposed SMEM + T_front_cache; Passes 3-4
+// and analytic Walk 6 solve 100% locally in SMEM via exact replay [SOLVER=1]
+// or safeguarded bracketed Grid-Newton [SOLVER=2], with exact overflow fallback).
+// ---------------------------------------------------------------------------
+template <bool FAST_EXP, bool USE_NEWTON>
+__global__ void __launch_bounds__(BLOCK_X * BLOCK_Y)
+medianDepthCachedSolverCUDA(
+	const uint2* __restrict__ ranges,
+	const uint32_t* __restrict__ point_list,
+	int W, int H,
+	const float2* __restrict__ points_xy_image,
+	const float* __restrict__ dirs,
+	const float4* __restrict__ conic_opacity,
+	const float4* __restrict__ ray_planes,
+	const float focal_x, const float focal_y,
+	const float* __restrict__ final_T,
+	const uint32_t* __restrict__ n_contrib,
+	const uint32_t* __restrict__ max_contrib,
+	float* __restrict__ out_median_depth,
+	float* __restrict__ out_median_valid,
+	float* __restrict__ median_t_buf,
+	float* __restrict__ median_dTdt_buf,
+	const uint32_t* __restrict__ sorted_tile_ids,
+	const int median_split_iters)
+{
+	auto block = cg::this_thread_block();
+	const uint32_t horizontal_blocks = (W + BLOCK_X - 1) / BLOCK_X;
+	const uint32_t block_id = (sorted_tile_ids != nullptr)
+		? sorted_tile_ids[block.group_index().x]
+		: (block.group_index().y * horizontal_blocks + block.group_index().x);
+	const uint32_t tile_x = block_id % horizontal_blocks;
+	const uint32_t tile_y = block_id / horizontal_blocks;
+	const uint2 pix = { tile_x * BLOCK_X + block.thread_index().x, tile_y * BLOCK_Y + block.thread_index().y };
+	const uint32_t pix_id = W * pix.y + pix.x;
+	const float2 pixf = { (float)pix.x, (float)pix.y };
+	const bool inside = pix.x < W && pix.y < H;
+
+	float dir_z_cam = 1.0f;
+	if (dirs != nullptr && inside)
+	{
+		const float dx = dirs[pix_id];
+		const float dy = dirs[H * W + pix_id];
+		const float dz = dirs[2 * H * W + pix_id];
+		dir_z_cam = dz * rnorm3df(dx, dy, dz);
+	}
+	else
+	{
+		const float2 pixnf = {
+			(pixf.x - (float)(W - 1) * 0.5f) / focal_x,
+			(pixf.y - (float)(H - 1) * 0.5f) / focal_y };
+		dir_z_cam = rnorm3df(pixnf.x, pixnf.y, 1.0f);
+	}
+
+	const uint2 range = ranges[block_id];
+	const float T = inside ? final_T[pix_id] : 1.0f;
+	const uint32_t last_contributor = inside ? n_contrib[pix_id] : 0;
+	const float mDepthinit = inside ? median_t_buf[pix_id] : 0.0f;
+
+	float depth_min = fmaxf(mDepthinit - MEDIAN_SAMPLE_RANGE, 0.f);
+	float depth_max = fmaxf(mDepthinit + MEDIAN_SAMPLE_RANGE, 0.f);
+	bool in_range = inside && (T <= MEDIAN_MIN_TRANSMITTANCE) && (last_contributor > 0);
+
+	__shared__ uint32_t s_max_last;
+	if (block.thread_rank() == 0) s_max_last = 0;
+	block.sync();
+	const uint32_t w_max_last = __reduce_max_sync(0xffffffffu, in_range ? last_contributor : 0u);
+	if ((block.thread_rank() & 31) == 0) atomicMax(&s_max_last, w_max_last);
+	block.sync();
+	const uint32_t max_contributor = min((uint32_t)(range.y - range.x), min(max_contrib[block_id], s_max_last));
+	const int m_rounds = ((int)max_contributor + BLOCK_SIZE - 1) / BLOCK_SIZE;
+
+	float t_med = 0.0f;
+	float dTdt = 0.0f;
+	bool median_ok = false;
+
+	if (max_contributor > 0 && __syncthreads_count(!in_range) < BLOCK_SIZE)
+	{
+		constexpr float MEDIAN_SLOPE_CUTOFF = 8.0f;
+		constexpr int MAX_CACHED = 12; // 12 * 3 = 36 floats/thread = 36 KiB SMEM (+10 KiB staging = 46 KiB <= 48 KiB)
+		constexpr int CACHE_PASS = 2;  // Populate cache on Walk 2 (width 0.05 -> 0.0125)
+		const int tid = (int)block.thread_rank();
+
+		__shared__ float2 collected_xy[BLOCK_SIZE];
+		__shared__ float4 collected_conic_opacity[BLOCK_SIZE];
+		__shared__ float4 collected_ray_planes[BLOCK_SIZE];
+		__shared__ float s_cache[MAX_CACHED * 3][BLOCK_SIZE];
+
+		float T_lo = 1.0f;
+		float T_hi = 1.0f;
+		float T_p[MEDIAN_SPLIT + 1];
+		float T_front_cache = 1.0f;
+		int n_cached = 0;
+		bool cache_overflow = false;
+
+		const int global_passes = min(median_split_iters, CACHE_PASS + 1);
+		for (int it = 0; it < global_passes; it++)
+		{
+			const float interval = (depth_max - depth_min) * (1.0f / (float)MEDIAN_SPLIT);
+			const float ts_hi = depth_min + interval * (float)MEDIAN_SPLIT;
+			const bool reuse_lo = (it > 0);
+			const bool reuse_hi = (it > 0) && (ts_hi == depth_max);
+			const int s_lo = reuse_lo ? 1 : 0;
+			const int s_hi = reuse_hi ? (MEDIAN_SPLIT - 1) : MEDIAN_SPLIT;
+			const bool record_cache = (it == CACHE_PASS);
+
+			#pragma unroll
+			for (int s = 0; s <= MEDIAN_SPLIT; s++) T_p[s] = 1.0f;
+			if (reuse_lo) T_p[0] = T_lo;
+			if (reuse_hi) T_p[MEDIAN_SPLIT] = T_hi;
+
 			bool m_done = !in_range;
 			int m_toDo = (int)max_contributor;
 			uint32_t m_contrib = 0;
@@ -883,8 +1682,10 @@ medianDepthCUDA(
 			{
 				if (m_rounds > 1)
 				{
-					if (__syncthreads_count(m_done) == BLOCK_SIZE)
-						break;
+					if (__syncthreads_count(m_done) == BLOCK_SIZE) break;
+				}
+				if (it == 0 || m_rounds > 1)
+				{
 					const int progress = i * BLOCK_SIZE + tid;
 					if (progress < (int)max_contributor)
 					{
@@ -896,7 +1697,8 @@ medianDepthCUDA(
 					block.sync();
 				}
 
-				for (int j = 0; !m_done && j < min(BLOCK_SIZE, m_toDo); j++)
+				const int limit = min(BLOCK_SIZE, m_toDo);
+				for (int j = 0; !m_done && j < limit; j++)
 				{
 					m_contrib++;
 					m_done = m_contrib >= last_contributor;
@@ -905,25 +1707,428 @@ medianDepthCUDA(
 					const float2 d = { xy.x - pixf.x, xy.y - pixf.y };
 					const float4 con_o = collected_conic_opacity[j];
 					const float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
-					if (power > 0.0f || power < -5.542f)
-						continue;
+					if (power > 0.0f || power < -5.542f) continue;
 
-					// Bit-exact pre-exp 8-sigma & rsigma>0 rejection eliminates ~90-95% of exp(power) calls.
 					const float4 rp = collected_ray_planes[j];
-					const float rsigma = rp.w;
-					if (rsigma <= 0.0f)
-						continue;
 					const float t_peak = rp.x * d.x + rp.y * d.y + rp.z;
-					const float t_delta = (t_med - t_peak) * rsigma;
-					const float abs_delta = fabsf(t_delta);
-					if (abs_delta >= MEDIAN_SLOPE_CUTOFF)
-						continue;
+					const float rsigma = rp.w;
+					const float cut = record_cache ? MEDIAN_SLOPE_CUTOFF : MEDIAN_GAUSS_CUTOFF;
+					if (rsigma <= 0.0f)
+					{
+						if (ts_hi <= t_peak) continue;
+					}
+					else
+					{
+						if ((ts_hi - t_peak) * rsigma <= -cut) continue;
+					}
 
 					const float exp_p = FAST_EXP ? __expf(power) : exp(power);
 					const float alpha = min(0.99f, con_o.w * exp_p);
-					if (alpha < 1.0f / 255.0f)
-						continue;
+					if (alpha < 1.0f / 255.0f) continue;
 
+					const float oma = 1.0f - alpha;
+					if (record_cache && !cache_overflow)
+					{
+						const bool front_8s = (rsigma <= 0.0f)
+							? (depth_min > t_peak)
+							: ((depth_min - t_peak) * rsigma >= MEDIAN_SLOPE_CUTOFF);
+						if (front_8s)
+						{
+							T_front_cache *= oma;
+						}
+						else if (n_cached < MAX_CACHED)
+						{
+							s_cache[3 * n_cached + 0][tid] = alpha;
+							s_cache[3 * n_cached + 1][tid] = t_peak;
+							s_cache[3 * n_cached + 2][tid] = rsigma;
+							n_cached++;
+						}
+						else
+						{
+							cache_overflow = true;
+						}
+					}
+
+					if (rsigma <= 0.0f)
+					{
+						if (depth_min > t_peak)
+						{
+							#pragma unroll
+							for (int s = 0; s <= MEDIAN_SPLIT; s++)
+								if (s >= s_lo && s <= s_hi) T_p[s] *= oma;
+						}
+						else
+						{
+							#pragma unroll
+							for (int s = 0; s <= MEDIAN_SPLIT; s++)
+							{
+								if (s >= s_lo && s <= s_hi)
+								{
+									const float ts = depth_min + interval * s;
+									if (ts > t_peak) T_p[s] *= oma;
+								}
+							}
+						}
+					}
+					else
+					{
+						if ((ts_hi - t_peak) * rsigma <= -MEDIAN_GAUSS_CUTOFF) continue;
+						const float d_lo = (depth_min - t_peak) * rsigma;
+						if (d_lo >= MEDIAN_GAUSS_CUTOFF)
+						{
+							#pragma unroll
+							for (int s = 0; s <= MEDIAN_SPLIT; s++)
+								if (s >= s_lo && s <= s_hi) T_p[s] *= oma;
+						}
+						else
+						{
+							#pragma unroll
+							for (int s = 0; s <= MEDIAN_SPLIT; s++)
+							{
+								if (s < s_lo || s > s_hi) continue;
+								const float ts = depth_min + interval * s;
+								const float delta = (ts - t_peak) * rsigma;
+								if (delta <= -MEDIAN_GAUSS_CUTOFF) continue;
+								if (delta >= MEDIAN_GAUSS_CUTOFF) { T_p[s] *= oma; continue; }
+								const float g = FAST_EXP ? __expf(-0.5f * delta * delta) : expf(-0.5f * delta * delta);
+								const float omg = 1.0f - alpha * g;
+								T_p[s] *= (ts > t_peak ? oma : omg) * rsqrtf(omg);
+							}
+						}
+					}
+				}
+			}
+
+			if (it == 0)
+				in_range = in_range && (T_p[0] >= 0.5f) && (T_p[MEDIAN_SPLIT] <= 0.5f);
+
+			int start_id = 0;
+			T_lo = T_p[0];
+			T_hi = T_p[1];
+			#pragma unroll
+			for (int p = 1; p < MEDIAN_SPLIT; p++)
+			{
+				const bool take = (T_p[p] >= 0.5f);
+				T_lo = take ? T_p[p] : T_lo;
+				T_hi = take ? T_p[p + 1] : T_hi;
+				start_id = take ? p : start_id;
+			}
+			depth_min = depth_min + (float)start_id * interval;
+			depth_max = depth_min + interval;
+		}
+
+		// Local SMEM solve for all non-overflowing pixels (ZERO global tile walks!)
+		const bool can_local = in_range && !cache_overflow && (median_split_iters == 5);
+		if (can_local)
+		{
+			if (!USE_NEWTON)
+			{
+				// P1: Exact local replay of Passes 3 & 4 from s_cache
+				for (int it = CACHE_PASS + 1; it < median_split_iters; it++)
+				{
+					const float interval = (depth_max - depth_min) * (1.0f / (float)MEDIAN_SPLIT);
+					const float ts_hi = depth_min + interval * (float)MEDIAN_SPLIT;
+					const bool reuse_hi = (ts_hi == depth_max);
+					const int s_hi = reuse_hi ? (MEDIAN_SPLIT - 1) : MEDIAN_SPLIT;
+					#pragma unroll
+					for (int s = 1; s <= MEDIAN_SPLIT; s++) T_p[s] = T_front_cache;
+					T_p[0] = T_lo;
+					if (reuse_hi) T_p[MEDIAN_SPLIT] = T_hi;
+
+					for (int c = 0; c < n_cached; c++)
+					{
+						const float alpha = s_cache[3 * c + 0][tid];
+						const float t_peak = s_cache[3 * c + 1][tid];
+						const float rsigma = s_cache[3 * c + 2][tid];
+						const float oma = 1.0f - alpha;
+						if (rsigma <= 0.0f)
+						{
+							if (ts_hi <= t_peak) continue;
+							if (depth_min > t_peak)
+							{
+								#pragma unroll
+								for (int s = 1; s <= MEDIAN_SPLIT; s++)
+									if (s <= s_hi) T_p[s] *= oma;
+							}
+							else
+							{
+								#pragma unroll
+								for (int s = 1; s <= MEDIAN_SPLIT; s++)
+									if (s <= s_hi && (depth_min + interval * s) > t_peak) T_p[s] *= oma;
+							}
+						}
+						else
+						{
+							if ((ts_hi - t_peak) * rsigma <= -MEDIAN_GAUSS_CUTOFF) continue;
+							if ((depth_min - t_peak) * rsigma >= MEDIAN_GAUSS_CUTOFF)
+							{
+								#pragma unroll
+								for (int s = 1; s <= MEDIAN_SPLIT; s++)
+									if (s <= s_hi) T_p[s] *= oma;
+							}
+							else
+							{
+								#pragma unroll
+								for (int s = 1; s <= MEDIAN_SPLIT; s++)
+								{
+									if (s > s_hi) continue;
+									const float ts = depth_min + interval * s;
+									const float delta = (ts - t_peak) * rsigma;
+									if (delta <= -MEDIAN_GAUSS_CUTOFF) continue;
+									if (delta >= MEDIAN_GAUSS_CUTOFF) { T_p[s] *= oma; continue; }
+									const float g = FAST_EXP ? __expf(-0.5f * delta * delta) : expf(-0.5f * delta * delta);
+									const float omg = 1.0f - alpha * g;
+									T_p[s] *= (ts > t_peak ? oma : omg) * rsqrtf(omg);
+								}
+							}
+						}
+					}
+
+					int start_id = 0;
+					T_lo = T_p[0];
+					T_hi = T_p[1];
+					#pragma unroll
+					for (int p = 1; p < MEDIAN_SPLIT; p++)
+					{
+						const bool take = (T_p[p] >= 0.5f);
+						T_lo = take ? T_p[p] : T_lo;
+						T_hi = take ? T_p[p + 1] : T_hi;
+						start_id = take ? p : start_id;
+					}
+					depth_min = depth_min + (float)start_id * interval;
+					depth_max = depth_min + interval;
+				}
+			}
+			else
+			{
+				// P2: Safeguarded Bracketed Grid-Newton over the 16-bin reference sub-grid
+				const float L0 = depth_min;
+				const float H0 = depth_max;
+				const float dx = (H0 - L0) * (1.0f / 16.0f);
+				int lo = 0, hi = 16;
+				int remaining = 6;
+				const float d_init = T_lo - T_hi;
+				float proposal = (d_init > 0.0f) ? (L0 + __saturatef((T_lo - 0.5f) / d_init) * (H0 - L0)) : NAN;
+
+				while (hi - lo > 1)
+				{
+					const int mid = (lo + hi) >> 1;
+					int k = mid;
+					if (isfinite(proposal) && proposal > (L0 + lo * dx) && proposal < (L0 + hi * dx))
+					{
+						k = __float2int_rn((proposal - L0) / fmaxf(dx, 1e-12f));
+						k = max(lo + 1, min(hi - 1, k));
+					}
+					const int budget = 1 << max(remaining - 1, 0);
+					if (max(k - lo, hi - k) > budget)
+						k = mid;
+
+					const float x = L0 + (float)k * dx;
+					float Tx = T_front_cache;
+					float Sx = 0.0f;
+					for (int c = 0; c < n_cached; c++)
+					{
+						const float alpha = s_cache[3 * c + 0][tid];
+						const float t_peak = s_cache[3 * c + 1][tid];
+						const float rsigma = s_cache[3 * c + 2][tid];
+						const float oma = 1.0f - alpha;
+						if (rsigma <= 0.0f)
+						{
+							if (x > t_peak) Tx *= oma;
+						}
+						else
+						{
+							const float delta = (x - t_peak) * rsigma;
+							if (delta <= -MEDIAN_GAUSS_CUTOFF) continue;
+							if (delta >= MEDIAN_GAUSS_CUTOFF) { Tx *= oma; continue; }
+							const float g = FAST_EXP ? __expf(-0.5f * delta * delta) : expf(-0.5f * delta * delta);
+							const float Gt = alpha * g;
+							const float omg = 1.0f - Gt;
+							Tx *= (x > t_peak ? oma : omg) * rsqrtf(omg);
+							Sx += 0.5f * (Gt / omg) * fabsf(delta) * rsigma;
+						}
+					}
+					if (Tx >= 0.5f) { lo = k; T_lo = Tx; }
+					else { hi = k; T_hi = Tx; }
+
+					proposal = NAN;
+					if (isfinite(Tx) && Tx > 0.0f && isfinite(Sx) && Sx > MEDIAN_MIN_SLOPE)
+					{
+						const float y = x + (Tx - 0.5f) / (Tx * Sx);
+						if (y > (L0 + lo * dx) && y < (L0 + hi * dx))
+							proposal = y;
+					}
+					remaining--;
+				}
+				depth_min = L0 + (float)lo * dx;
+				depth_max = L0 + (float)hi * dx;
+			}
+
+			const float denom = T_lo - T_hi;
+			const float w_max = (denom > 0.0f) ? __saturatef((T_lo - 0.5f) / denom) : 0.0f;
+			t_med = w_max * depth_max + (1.0f - w_max) * depth_min;
+
+			// Local analytic slope dT/dt from s_cache (ZERO global tile walk!)
+			for (int c = 0; c < n_cached; c++)
+			{
+				const float rsigma = s_cache[3 * c + 2][tid];
+				if (rsigma <= 0.0f) continue;
+				const float t_peak = s_cache[3 * c + 1][tid];
+				const float t_delta = (t_med - t_peak) * rsigma;
+				const float abs_delta = fabsf(t_delta);
+				if (abs_delta >= MEDIAN_SLOPE_CUTOFF) continue;
+				const float alpha = s_cache[3 * c + 0][tid];
+				const float Gt = alpha * (FAST_EXP ? __expf(-0.5f * t_delta * t_delta) : expf(-0.5f * t_delta * t_delta));
+				dTdt += -0.25f * Gt / (1.0f - Gt) * abs_delta * rsigma;
+			}
+		}
+
+		// Exact overflow fallback: only executes if >=1 in-range pixel in the CTA exceeded 12 straddlers
+		const bool need_fallback = in_range && !can_local;
+		if (__syncthreads_count(need_fallback) > 0)
+		{
+			for (int it = global_passes; it < median_split_iters; it++)
+			{
+				const float interval = (depth_max - depth_min) * (1.0f / (float)MEDIAN_SPLIT);
+				const float ts_hi = depth_min + interval * (float)MEDIAN_SPLIT;
+				const bool reuse_hi = (ts_hi == depth_max);
+				const int s_hi = reuse_hi ? (MEDIAN_SPLIT - 1) : MEDIAN_SPLIT;
+				#pragma unroll
+				for (int s = 1; s <= MEDIAN_SPLIT; s++) T_p[s] = 1.0f;
+				T_p[0] = T_lo;
+				if (reuse_hi) T_p[MEDIAN_SPLIT] = T_hi;
+
+				bool m_done = !need_fallback;
+				int m_toDo = (int)max_contributor;
+				uint32_t m_contrib = 0;
+				for (int i = 0; i < m_rounds; i++, m_toDo -= BLOCK_SIZE)
+				{
+					if (m_rounds > 1)
+					{
+						if (__syncthreads_count(m_done) == BLOCK_SIZE) break;
+						const int progress = i * BLOCK_SIZE + tid;
+						if (progress < (int)max_contributor)
+						{
+							const int coll_id = point_list[range.x + progress];
+							collected_xy[tid] = points_xy_image[coll_id];
+							collected_conic_opacity[tid] = conic_opacity[coll_id];
+							collected_ray_planes[tid] = ray_planes[coll_id];
+						}
+						block.sync();
+					}
+					for (int j = 0; !m_done && j < min(BLOCK_SIZE, m_toDo); j++)
+					{
+						m_contrib++;
+						m_done = m_contrib >= last_contributor;
+						const float2 xy = collected_xy[j];
+						const float2 d = { xy.x - pixf.x, xy.y - pixf.y };
+						const float4 con_o = collected_conic_opacity[j];
+						const float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
+						if (power > 0.0f || power < -5.542f) continue;
+						const float4 rp = collected_ray_planes[j];
+						const float t_peak = rp.x * d.x + rp.y * d.y + rp.z;
+						const float rsigma = rp.w;
+						if (rsigma <= 0.0f) { if (ts_hi <= t_peak) continue; }
+						else { if ((ts_hi - t_peak) * rsigma <= -MEDIAN_GAUSS_CUTOFF) continue; }
+						const float exp_p = FAST_EXP ? __expf(power) : exp(power);
+						const float alpha = min(0.99f, con_o.w * exp_p);
+						if (alpha < 1.0f / 255.0f) continue;
+						const float oma = 1.0f - alpha;
+						if (rsigma <= 0.0f)
+						{
+							#pragma unroll
+							for (int s = 1; s <= MEDIAN_SPLIT; s++)
+								if (s <= s_hi && (depth_min + interval * s) > t_peak) T_p[s] *= oma;
+						}
+						else
+						{
+							const float d_lo = (depth_min - t_peak) * rsigma;
+							if (d_lo >= MEDIAN_GAUSS_CUTOFF)
+							{
+								#pragma unroll
+								for (int s = 1; s <= MEDIAN_SPLIT; s++)
+									if (s <= s_hi) T_p[s] *= oma;
+							}
+							else
+							{
+								#pragma unroll
+								for (int s = 1; s <= MEDIAN_SPLIT; s++)
+								{
+									if (s > s_hi) continue;
+									const float ts = depth_min + interval * s;
+									const float delta = (ts - t_peak) * rsigma;
+									if (delta <= -MEDIAN_GAUSS_CUTOFF) continue;
+									if (delta >= MEDIAN_GAUSS_CUTOFF) { T_p[s] *= oma; continue; }
+									const float g = FAST_EXP ? __expf(-0.5f * delta * delta) : expf(-0.5f * delta * delta);
+									const float omg = 1.0f - alpha * g;
+									T_p[s] *= (ts > t_peak ? oma : omg) * rsqrtf(omg);
+								}
+							}
+						}
+					}
+				}
+				if (need_fallback)
+				{
+					int start_id = 0;
+					T_lo = T_p[0];
+					T_hi = T_p[1];
+					#pragma unroll
+					for (int p = 1; p < MEDIAN_SPLIT; p++)
+					{
+						const bool take = (T_p[p] >= 0.5f);
+						T_lo = take ? T_p[p] : T_lo;
+						T_hi = take ? T_p[p + 1] : T_hi;
+						start_id = take ? p : start_id;
+					}
+					depth_min = depth_min + (float)start_id * interval;
+					depth_max = depth_min + interval;
+				}
+			}
+
+			if (need_fallback)
+			{
+				const float denom = T_lo - T_hi;
+				const float w_max = (denom > 0.0f) ? __saturatef((T_lo - 0.5f) / denom) : 0.0f;
+				t_med = w_max * depth_max + (1.0f - w_max) * depth_min;
+			}
+
+			bool m_done = !need_fallback;
+			int m_toDo = (int)max_contributor;
+			uint32_t m_contrib = 0;
+			for (int i = 0; i < m_rounds; i++, m_toDo -= BLOCK_SIZE)
+			{
+				if (m_rounds > 1)
+				{
+					if (__syncthreads_count(m_done) == BLOCK_SIZE) break;
+					const int progress = i * BLOCK_SIZE + tid;
+					if (progress < (int)max_contributor)
+					{
+						const int coll_id = point_list[range.x + progress];
+						collected_xy[tid] = points_xy_image[coll_id];
+						collected_conic_opacity[tid] = conic_opacity[coll_id];
+						collected_ray_planes[tid] = ray_planes[coll_id];
+					}
+					block.sync();
+				}
+				for (int j = 0; !m_done && j < min(BLOCK_SIZE, m_toDo); j++)
+				{
+					m_contrib++;
+					m_done = m_contrib >= last_contributor;
+					const float2 xy = collected_xy[j];
+					const float2 d = { xy.x - pixf.x, xy.y - pixf.y };
+					const float4 con_o = collected_conic_opacity[j];
+					const float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
+					if (power > 0.0f || power < -5.542f) continue;
+					const float4 rp = collected_ray_planes[j];
+					const float rsigma = rp.w;
+					if (rsigma <= 0.0f) continue;
+					const float t_peak = rp.x * d.x + rp.y * d.y + rp.z;
+					const float t_delta = (t_med - t_peak) * rsigma;
+					const float abs_delta = fabsf(t_delta);
+					if (abs_delta >= MEDIAN_SLOPE_CUTOFF) continue;
+					const float exp_p = FAST_EXP ? __expf(power) : exp(power);
+					const float alpha = min(0.99f, con_o.w * exp_p);
+					if (alpha < 1.0f / 255.0f) continue;
 					const float Gt = alpha * (FAST_EXP ? __expf(-0.5f * t_delta * t_delta) : expf(-0.5f * t_delta * t_delta));
 					dTdt += -0.25f * Gt / (1.0f - Gt) * abs_delta * rsigma;
 				}
@@ -931,11 +2136,628 @@ medianDepthCUDA(
 		}
 
 		median_ok = in_range && (t_med > 0.0f) && (-dTdt > MEDIAN_MIN_SLOPE);
-		if (!median_ok)
+		if (!median_ok) { t_med = 0.0f; dTdt = 0.0f; }
+	}
+
+	if (inside)
+	{
+		out_median_depth[pix_id] = median_ok ? (t_med * dir_z_cam) : 0.0f;
+		out_median_valid[pix_id] = median_ok ? 1.0f : 0.0f;
+		median_t_buf[pix_id] = t_med;
+		median_dTdt_buf[pix_id] = dTdt;
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Direction 3B (gated: VCR_MEDIAN_SOLVER=3|4): 4-Walk Wide-Radix Solver + Warp 1-bit Bitmap
+// Cuts 6 global tile walks down to 4 walks (8 -> 8 -> LAST_SPLIT + analytic Walk 4)
+// with ZERO CTA overflow and 26.6 KiB SMEM (full Hopper occupancy):
+//   SOLVER=3 (LAST_SPLIT=16): 8 * 8 * 16 = 1024 exact reference grid resolution!
+//   SOLVER=4 (LAST_SPLIT=8):  8 * 8 * 8  = 512 grid resolution (<= 64 regs).
+// ---------------------------------------------------------------------------
+template <bool FAST_EXP, int LAST_SPLIT>
+__global__ void __launch_bounds__(BLOCK_X * BLOCK_Y)
+medianDepthFastWalkCUDA(
+	const uint2* __restrict__ ranges,
+	const uint32_t* __restrict__ point_list,
+	int W, int H,
+	const float2* __restrict__ points_xy_image,
+	const float* __restrict__ dirs,
+	const float4* __restrict__ conic_opacity,
+	const float4* __restrict__ ray_planes,
+	const float focal_x, const float focal_y,
+	const float* __restrict__ final_T,
+	const uint32_t* __restrict__ n_contrib,
+	const uint32_t* __restrict__ max_contrib,
+	float* __restrict__ out_median_depth,
+	float* __restrict__ out_median_valid,
+	float* __restrict__ median_t_buf,
+	float* __restrict__ median_dTdt_buf,
+	const uint32_t* __restrict__ sorted_tile_ids,
+	const int /*median_split_iters*/)
+{
+	auto block = cg::this_thread_block();
+	const uint32_t horizontal_blocks = (W + BLOCK_X - 1) / BLOCK_X;
+	const uint32_t block_id = (sorted_tile_ids != nullptr)
+		? sorted_tile_ids[block.group_index().x]
+		: (block.group_index().y * horizontal_blocks + block.group_index().x);
+	const uint32_t tile_x = block_id % horizontal_blocks;
+	const uint32_t tile_y = block_id / horizontal_blocks;
+	const uint2 pix = { tile_x * BLOCK_X + block.thread_index().x, tile_y * BLOCK_Y + block.thread_index().y };
+	const uint32_t pix_id = W * pix.y + pix.x;
+	const float2 pixf = { (float)pix.x, (float)pix.y };
+	const bool inside = pix.x < W && pix.y < H;
+
+	float dir_z_cam = 1.0f;
+	if (dirs != nullptr && inside)
+	{
+		const float dx = dirs[pix_id];
+		const float dy = dirs[H * W + pix_id];
+		const float dz = dirs[2 * H * W + pix_id];
+		dir_z_cam = dz * rnorm3df(dx, dy, dz);
+	}
+	else
+	{
+		const float2 pixnf = {
+			(pixf.x - (float)(W - 1) * 0.5f) / focal_x,
+			(pixf.y - (float)(H - 1) * 0.5f) / focal_y };
+		dir_z_cam = rnorm3df(pixnf.x, pixnf.y, 1.0f);
+	}
+
+	const uint2 range = ranges[block_id];
+	const float T = inside ? final_T[pix_id] : 1.0f;
+	const uint32_t last_contributor = inside ? n_contrib[pix_id] : 0;
+	const float mDepthinit = inside ? median_t_buf[pix_id] : 0.0f;
+
+	float depth_min = fmaxf(mDepthinit - MEDIAN_SAMPLE_RANGE, 0.f);
+	float depth_max = fmaxf(mDepthinit + MEDIAN_SAMPLE_RANGE, 0.f);
+	bool in_range = inside && (T <= MEDIAN_MIN_TRANSMITTANCE) && (last_contributor > 0);
+
+	__shared__ uint32_t s_max_last;
+	if (block.thread_rank() == 0) s_max_last = 0;
+	block.sync();
+	const uint32_t w_max_last = __reduce_max_sync(0xffffffffu, in_range ? last_contributor : 0u);
+	if ((block.thread_rank() & 31) == 0) atomicMax(&s_max_last, w_max_last);
+	block.sync();
+	const uint32_t max_contributor = min((uint32_t)(range.y - range.x), min(max_contrib[block_id], s_max_last));
+	const int m_rounds = ((int)max_contributor + BLOCK_SIZE - 1) / BLOCK_SIZE;
+
+	float t_med = 0.0f;
+	float dTdt = 0.0f;
+	bool median_ok = false;
+
+	if (max_contributor > 0 && __syncthreads_count(!in_range) < BLOCK_SIZE)
+	{
+		constexpr float MEDIAN_SLOPE_CUTOFF = 8.0f;
+		constexpr int BITMAP_MAX_GAUSSIANS = 16384;
+		constexpr int BITMAP_WORDS_PER_WARP = BITMAP_MAX_GAUSSIANS / 32;
+		const int tid = (int)block.thread_rank();
+		const int warp_id = tid >> 5;
+		const int lane_id = tid & 31;
+
+		__shared__ float2 collected_xy[BLOCK_SIZE];
+		__shared__ float4 collected_conic_opacity[BLOCK_SIZE];
+		__shared__ float4 collected_ray_planes[BLOCK_SIZE];
+		__shared__ uint32_t s_warp_bitmap[BLOCK_SIZE / 32][BITMAP_WORDS_PER_WARP];
+
+		float T_lo = 1.0f;
+		float T_hi = 1.0f;
+
+		// Walks 0 & 1: 8-way subdivision (0.8 -> 0.1 -> 0.0125)
 		{
-			t_med = 0.0f;
-			dTdt = 0.0f;
+			float T_p[9];
+			for (int it = 0; it < 2; it++)
+			{
+				const float interval = (depth_max - depth_min) * 0.125f;
+				const float ts_hi = depth_min + interval * 8.0f;
+				const bool reuse_lo = (it > 0);
+				const bool reuse_hi = (it > 0) && (ts_hi == depth_max);
+				const int s_lo = reuse_lo ? 1 : 0;
+				const int s_hi = reuse_hi ? 7 : 8;
+
+				#pragma unroll
+				for (int s = 0; s <= 8; s++) T_p[s] = 1.0f;
+				if (reuse_lo) T_p[0] = T_lo;
+				if (reuse_hi) T_p[8] = T_hi;
+
+				int m_toDo = (int)max_contributor;
+				for (int i = 0; i < m_rounds; i++, m_toDo -= BLOCK_SIZE)
+				{
+					const uint32_t g_base = (uint32_t)(i * BLOCK_SIZE);
+					if (m_rounds > 1)
+					{
+						const bool done_round = (!in_range) || (g_base >= last_contributor);
+						if (__syncthreads_count(done_round) == BLOCK_SIZE) break;
+					}
+					if (it == 0 || m_rounds > 1)
+					{
+						const int progress = (int)g_base + tid;
+						if (progress < (int)max_contributor)
+						{
+							const int coll_id = point_list[range.x + progress];
+							collected_xy[tid] = points_xy_image[coll_id];
+							collected_conic_opacity[tid] = conic_opacity[coll_id];
+							collected_ray_planes[tid] = ray_planes[coll_id];
+						}
+						block.sync();
+					}
+
+					const int limit = min(BLOCK_SIZE, m_toDo);
+					const bool use_bmp_round = (g_base < (uint32_t)BITMAP_MAX_GAUSSIANS);
+
+					if (it == 0 && use_bmp_round)
+					{
+						const int n_words = (limit + 31) >> 5;
+						for (int w = 0; w < n_words; w++)
+						{
+							const int j_base = w << 5;
+							const int j_end = min(32, limit - j_base);
+							uint32_t word_mask = 0u;
+							for (int b = 0; b < j_end; b++)
+							{
+								const int j = j_base + b;
+								const uint32_t g_idx = g_base + (uint32_t)j;
+								bool hit_bmp = false;
+								if (in_range && g_idx < last_contributor)
+								{
+									const float2 xy = collected_xy[j];
+									const float2 d = { xy.x - pixf.x, xy.y - pixf.y };
+									const float4 con_o = collected_conic_opacity[j];
+									const float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
+									if (!(power > 0.0f || power < -5.542f))
+									{
+										const float4 rp = collected_ray_planes[j];
+										const float t_peak = rp.x * d.x + rp.y * d.y + rp.z;
+										const float rsigma = rp.w;
+										const bool behind_8s = (rsigma <= 0.0f)
+											? (ts_hi <= t_peak)
+											: ((ts_hi - t_peak) * rsigma <= -MEDIAN_SLOPE_CUTOFF);
+										if (!behind_8s)
+										{
+											hit_bmp = true;
+											const bool behind_6s = (rsigma > 0.0f)
+												&& ((ts_hi - t_peak) * rsigma <= -MEDIAN_GAUSS_CUTOFF);
+											if (!behind_6s)
+											{
+												const float exp_p = FAST_EXP ? __expf(power) : exp(power);
+												const float alpha = min(0.99f, con_o.w * exp_p);
+												if (alpha >= 1.0f / 255.0f)
+												{
+													const float oma = 1.0f - alpha;
+													if (rsigma <= 0.0f)
+													{
+														if (depth_min > t_peak)
+														{
+															#pragma unroll
+															for (int s = 0; s <= 8; s++) T_p[s] *= oma;
+														}
+														else
+														{
+															#pragma unroll
+															for (int s = 0; s <= 8; s++)
+																if ((depth_min + interval * s) > t_peak) T_p[s] *= oma;
+														}
+													}
+													else if ((depth_min - t_peak) * rsigma >= MEDIAN_GAUSS_CUTOFF)
+													{
+														#pragma unroll
+														for (int s = 0; s <= 8; s++) T_p[s] *= oma;
+													}
+													else
+													{
+														#pragma unroll
+														for (int s = 0; s <= 8; s++)
+														{
+															const float ts = depth_min + interval * s;
+															const float delta = (ts - t_peak) * rsigma;
+															if (delta <= -MEDIAN_GAUSS_CUTOFF) continue;
+															if (delta >= MEDIAN_GAUSS_CUTOFF) { T_p[s] *= oma; continue; }
+															const float g = FAST_EXP ? __expf(-0.5f * delta * delta) : expf(-0.5f * delta * delta);
+															const float omg = 1.0f - alpha * g;
+															T_p[s] *= (ts > t_peak ? oma : omg) * rsqrtf(omg);
+														}
+													}
+												}
+											}
+										}
+									}
+								}
+								if (__any_sync(0xffffffffu, hit_bmp)) word_mask |= (1u << b);
+							}
+							if (lane_id == 0) s_warp_bitmap[warp_id][i * 8 + w] = word_mask;
+						}
+						if (lane_id == 0)
+							for (int w = n_words; w < 8; w++) s_warp_bitmap[warp_id][i * 8 + w] = 0u;
+					}
+					else if (it > 0 && use_bmp_round)
+					{
+						if (in_range && g_base < last_contributor)
+						{
+							const int n_words = (limit + 31) >> 5;
+							for (int w = 0; w < n_words; w++)
+							{
+								uint32_t mask = s_warp_bitmap[warp_id][i * 8 + w];
+								while (mask)
+								{
+									const int b = __ffs(mask) - 1;
+									mask &= mask - 1;
+									const int j = (w << 5) | b;
+									if (g_base + (uint32_t)j >= last_contributor) break;
+									const float2 xy = collected_xy[j];
+									const float2 d = { xy.x - pixf.x, xy.y - pixf.y };
+									const float4 con_o = collected_conic_opacity[j];
+									const float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
+									if (power > 0.0f || power < -5.542f) continue;
+									const float4 rp = collected_ray_planes[j];
+									const float t_peak = rp.x * d.x + rp.y * d.y + rp.z;
+									const float rsigma = rp.w;
+									if (rsigma <= 0.0f) { if (ts_hi <= t_peak) continue; }
+									else { if ((ts_hi - t_peak) * rsigma <= -MEDIAN_GAUSS_CUTOFF) continue; }
+									const float exp_p = FAST_EXP ? __expf(power) : exp(power);
+									const float alpha = min(0.99f, con_o.w * exp_p);
+									if (alpha < 1.0f / 255.0f) continue;
+									const float oma = 1.0f - alpha;
+									if (rsigma <= 0.0f)
+									{
+										if (depth_min > t_peak)
+										{
+											#pragma unroll
+											for (int s = 1; s <= 8; s++) if (s <= s_hi) T_p[s] *= oma;
+										}
+										else
+										{
+											#pragma unroll
+											for (int s = 1; s <= 8; s++)
+												if (s <= s_hi && (depth_min + interval * s) > t_peak) T_p[s] *= oma;
+										}
+									}
+									else if ((depth_min - t_peak) * rsigma >= MEDIAN_GAUSS_CUTOFF)
+									{
+										#pragma unroll
+										for (int s = 1; s <= 8; s++) if (s <= s_hi) T_p[s] *= oma;
+									}
+									else
+									{
+										#pragma unroll
+										for (int s = 1; s <= 8; s++)
+										{
+											if (s > s_hi) continue;
+											const float ts = depth_min + interval * s;
+											const float delta = (ts - t_peak) * rsigma;
+											if (delta <= -MEDIAN_GAUSS_CUTOFF) continue;
+											if (delta >= MEDIAN_GAUSS_CUTOFF) { T_p[s] *= oma; continue; }
+											const float g = FAST_EXP ? __expf(-0.5f * delta * delta) : expf(-0.5f * delta * delta);
+											const float omg = 1.0f - alpha * g;
+											T_p[s] *= (ts > t_peak ? oma : omg) * rsqrtf(omg);
+										}
+									}
+								}
+							}
+						}
+					}
+					else
+					{
+						for (int j = 0; in_range && j < limit; j++)
+						{
+							if (g_base + (uint32_t)j >= last_contributor) break;
+							const float2 xy = collected_xy[j];
+							const float2 d = { xy.x - pixf.x, xy.y - pixf.y };
+							const float4 con_o = collected_conic_opacity[j];
+							const float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
+							if (power > 0.0f || power < -5.542f) continue;
+							const float4 rp = collected_ray_planes[j];
+							const float t_peak = rp.x * d.x + rp.y * d.y + rp.z;
+							const float rsigma = rp.w;
+							if (rsigma <= 0.0f) { if (ts_hi <= t_peak) continue; }
+							else { if ((ts_hi - t_peak) * rsigma <= -MEDIAN_GAUSS_CUTOFF) continue; }
+							const float exp_p = FAST_EXP ? __expf(power) : exp(power);
+							const float alpha = min(0.99f, con_o.w * exp_p);
+							if (alpha < 1.0f / 255.0f) continue;
+							const float oma = 1.0f - alpha;
+							if (rsigma <= 0.0f)
+							{
+								#pragma unroll
+								for (int s = 0; s <= 8; s++)
+									if (s >= s_lo && s <= s_hi && (depth_min + interval * s) > t_peak) T_p[s] *= oma;
+							}
+							else if ((depth_min - t_peak) * rsigma >= MEDIAN_GAUSS_CUTOFF)
+							{
+								#pragma unroll
+								for (int s = 0; s <= 8; s++) if (s >= s_lo && s <= s_hi) T_p[s] *= oma;
+							}
+							else
+							{
+								#pragma unroll
+								for (int s = 0; s <= 8; s++)
+								{
+									if (s < s_lo || s > s_hi) continue;
+									const float ts = depth_min + interval * s;
+									const float delta = (ts - t_peak) * rsigma;
+									if (delta <= -MEDIAN_GAUSS_CUTOFF) continue;
+									if (delta >= MEDIAN_GAUSS_CUTOFF) { T_p[s] *= oma; continue; }
+									const float g = FAST_EXP ? __expf(-0.5f * delta * delta) : expf(-0.5f * delta * delta);
+									const float omg = 1.0f - alpha * g;
+									T_p[s] *= (ts > t_peak ? oma : omg) * rsqrtf(omg);
+								}
+							}
+						}
+					}
+				}
+
+				if (it == 0)
+				{
+					__syncwarp();
+					in_range = in_range && (T_p[0] >= 0.5f) && (T_p[8] <= 0.5f);
+				}
+
+				int start_id = 0;
+				T_lo = T_p[0];
+				T_hi = T_p[1];
+				#pragma unroll
+				for (int p = 1; p < 8; p++)
+				{
+					const bool take = (T_p[p] >= 0.5f);
+					T_lo = take ? T_p[p] : T_lo;
+					T_hi = take ? T_p[p + 1] : T_hi;
+					start_id = take ? p : start_id;
+				}
+				depth_min = depth_min + (float)start_id * interval;
+				depth_max = depth_min + interval;
+			}
 		}
+
+		// Walk 2: LAST_SPLIT-way subdivision (8 -> 512 total, 16 -> 1024 exact total)
+		{
+			float T_p[LAST_SPLIT + 1];
+			const float interval = (depth_max - depth_min) * (1.0f / (float)LAST_SPLIT);
+			const float ts_hi = depth_min + interval * (float)LAST_SPLIT;
+			const bool reuse_hi = (ts_hi == depth_max);
+			const int s_hi = reuse_hi ? (LAST_SPLIT - 1) : LAST_SPLIT;
+
+			#pragma unroll
+			for (int s = 1; s <= LAST_SPLIT; s++) T_p[s] = 1.0f;
+			T_p[0] = T_lo;
+			if (reuse_hi) T_p[LAST_SPLIT] = T_hi;
+
+			int m_toDo = (int)max_contributor;
+			for (int i = 0; i < m_rounds; i++, m_toDo -= BLOCK_SIZE)
+			{
+				const uint32_t g_base = (uint32_t)(i * BLOCK_SIZE);
+				if (m_rounds > 1)
+				{
+					const bool done_round = (!in_range) || (g_base >= last_contributor);
+					if (__syncthreads_count(done_round) == BLOCK_SIZE) break;
+					const int progress = (int)g_base + tid;
+					if (progress < (int)max_contributor)
+					{
+						const int coll_id = point_list[range.x + progress];
+						collected_xy[tid] = points_xy_image[coll_id];
+						collected_conic_opacity[tid] = conic_opacity[coll_id];
+						collected_ray_planes[tid] = ray_planes[coll_id];
+					}
+					block.sync();
+				}
+
+				const int limit = min(BLOCK_SIZE, m_toDo);
+				if (g_base < (uint32_t)BITMAP_MAX_GAUSSIANS)
+				{
+					if (in_range && g_base < last_contributor)
+					{
+						const int n_words = (limit + 31) >> 5;
+						for (int w = 0; w < n_words; w++)
+						{
+							uint32_t mask = s_warp_bitmap[warp_id][i * 8 + w];
+							while (mask)
+							{
+								const int b = __ffs(mask) - 1;
+								mask &= mask - 1;
+								const int j = (w << 5) | b;
+								if (g_base + (uint32_t)j >= last_contributor) break;
+								const float2 xy = collected_xy[j];
+								const float2 d = { xy.x - pixf.x, xy.y - pixf.y };
+								const float4 con_o = collected_conic_opacity[j];
+								const float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
+								if (power > 0.0f || power < -5.542f) continue;
+								const float4 rp = collected_ray_planes[j];
+								const float t_peak = rp.x * d.x + rp.y * d.y + rp.z;
+								const float rsigma = rp.w;
+								if (rsigma <= 0.0f) { if (ts_hi <= t_peak) continue; }
+								else { if ((ts_hi - t_peak) * rsigma <= -MEDIAN_GAUSS_CUTOFF) continue; }
+								const float exp_p = FAST_EXP ? __expf(power) : exp(power);
+								const float alpha = min(0.99f, con_o.w * exp_p);
+								if (alpha < 1.0f / 255.0f) continue;
+								const float oma = 1.0f - alpha;
+								if (rsigma <= 0.0f)
+								{
+									if (depth_min > t_peak)
+									{
+										#pragma unroll
+										for (int s = 1; s <= LAST_SPLIT; s++) if (s <= s_hi) T_p[s] *= oma;
+									}
+									else
+									{
+										#pragma unroll
+										for (int s = 1; s <= LAST_SPLIT; s++)
+											if (s <= s_hi && (depth_min + interval * s) > t_peak) T_p[s] *= oma;
+									}
+								}
+								else if ((depth_min - t_peak) * rsigma >= MEDIAN_GAUSS_CUTOFF)
+								{
+									#pragma unroll
+									for (int s = 1; s <= LAST_SPLIT; s++) if (s <= s_hi) T_p[s] *= oma;
+								}
+								else
+								{
+									#pragma unroll
+									for (int s = 1; s <= LAST_SPLIT; s++)
+									{
+										if (s > s_hi) continue;
+										const float ts = depth_min + interval * s;
+										const float delta = (ts - t_peak) * rsigma;
+										if (delta <= -MEDIAN_GAUSS_CUTOFF) continue;
+										if (delta >= MEDIAN_GAUSS_CUTOFF) { T_p[s] *= oma; continue; }
+										const float g = FAST_EXP ? __expf(-0.5f * delta * delta) : expf(-0.5f * delta * delta);
+										const float omg = 1.0f - alpha * g;
+										T_p[s] *= (ts > t_peak ? oma : omg) * rsqrtf(omg);
+									}
+								}
+							}
+						}
+					}
+				}
+				else
+				{
+					for (int j = 0; in_range && j < limit; j++)
+					{
+						if (g_base + (uint32_t)j >= last_contributor) break;
+						const float2 xy = collected_xy[j];
+						const float2 d = { xy.x - pixf.x, xy.y - pixf.y };
+						const float4 con_o = collected_conic_opacity[j];
+						const float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
+						if (power > 0.0f || power < -5.542f) continue;
+						const float4 rp = collected_ray_planes[j];
+						const float t_peak = rp.x * d.x + rp.y * d.y + rp.z;
+						const float rsigma = rp.w;
+						if (rsigma <= 0.0f) { if (ts_hi <= t_peak) continue; }
+						else { if ((ts_hi - t_peak) * rsigma <= -MEDIAN_GAUSS_CUTOFF) continue; }
+						const float exp_p = FAST_EXP ? __expf(power) : exp(power);
+						const float alpha = min(0.99f, con_o.w * exp_p);
+						if (alpha < 1.0f / 255.0f) continue;
+						const float oma = 1.0f - alpha;
+						if (rsigma <= 0.0f)
+						{
+							#pragma unroll
+							for (int s = 1; s <= LAST_SPLIT; s++)
+								if (s <= s_hi && (depth_min + interval * s) > t_peak) T_p[s] *= oma;
+						}
+						else if ((depth_min - t_peak) * rsigma >= MEDIAN_GAUSS_CUTOFF)
+						{
+							#pragma unroll
+							for (int s = 1; s <= LAST_SPLIT; s++) if (s <= s_hi) T_p[s] *= oma;
+						}
+						else
+						{
+							#pragma unroll
+							for (int s = 1; s <= LAST_SPLIT; s++)
+							{
+								if (s > s_hi) continue;
+								const float ts = depth_min + interval * s;
+								const float delta = (ts - t_peak) * rsigma;
+								if (delta <= -MEDIAN_GAUSS_CUTOFF) continue;
+								if (delta >= MEDIAN_GAUSS_CUTOFF) { T_p[s] *= oma; continue; }
+								const float g = FAST_EXP ? __expf(-0.5f * delta * delta) : expf(-0.5f * delta * delta);
+								const float omg = 1.0f - alpha * g;
+								T_p[s] *= (ts > t_peak ? oma : omg) * rsqrtf(omg);
+							}
+						}
+					}
+				}
+			}
+
+			int start_id = 0;
+			T_lo = T_p[0];
+			T_hi = T_p[1];
+			#pragma unroll
+			for (int p = 1; p < LAST_SPLIT; p++)
+			{
+				const bool take = (T_p[p] >= 0.5f);
+				T_lo = take ? T_p[p] : T_lo;
+				T_hi = take ? T_p[p + 1] : T_hi;
+				start_id = take ? p : start_id;
+			}
+			depth_min = depth_min + (float)start_id * interval;
+			depth_max = depth_min + interval;
+		}
+
+		const float denom = T_lo - T_hi;
+		const float w_max = (denom > 0.0f) ? __saturatef((T_lo - 0.5f) / denom) : 0.0f;
+		t_med = in_range ? (w_max * depth_max + (1.0f - w_max) * depth_min) : 0.0f;
+
+		// Walk 3 (final): Analytic slope dT/dt using Warp 1-bit bitmap
+		{
+			int m_toDo = (int)max_contributor;
+			for (int i = 0; i < m_rounds; i++, m_toDo -= BLOCK_SIZE)
+			{
+				const uint32_t g_base = (uint32_t)(i * BLOCK_SIZE);
+				if (m_rounds > 1)
+				{
+					const bool done_round = (!in_range) || (g_base >= last_contributor);
+					if (__syncthreads_count(done_round) == BLOCK_SIZE) break;
+					const int progress = (int)g_base + tid;
+					if (progress < (int)max_contributor)
+					{
+						const int coll_id = point_list[range.x + progress];
+						collected_xy[tid] = points_xy_image[coll_id];
+						collected_conic_opacity[tid] = conic_opacity[coll_id];
+						collected_ray_planes[tid] = ray_planes[coll_id];
+					}
+					block.sync();
+				}
+				const int limit = min(BLOCK_SIZE, m_toDo);
+				if (g_base < (uint32_t)BITMAP_MAX_GAUSSIANS)
+				{
+					if (in_range && g_base < last_contributor)
+					{
+						const int n_words = (limit + 31) >> 5;
+						for (int w = 0; w < n_words; w++)
+						{
+							uint32_t mask = s_warp_bitmap[warp_id][i * 8 + w];
+							while (mask)
+							{
+								const int b = __ffs(mask) - 1;
+								mask &= mask - 1;
+								const int j = (w << 5) | b;
+								if (g_base + (uint32_t)j >= last_contributor) break;
+								const float2 xy = collected_xy[j];
+								const float2 d = { xy.x - pixf.x, xy.y - pixf.y };
+								const float4 con_o = collected_conic_opacity[j];
+								const float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
+								if (power > 0.0f || power < -5.542f) continue;
+								const float4 rp = collected_ray_planes[j];
+								const float rsigma = rp.w;
+								if (rsigma <= 0.0f) continue;
+								const float t_peak = rp.x * d.x + rp.y * d.y + rp.z;
+								const float t_delta = (t_med - t_peak) * rsigma;
+								const float abs_delta = fabsf(t_delta);
+								if (abs_delta >= MEDIAN_SLOPE_CUTOFF) continue;
+								const float exp_p = FAST_EXP ? __expf(power) : exp(power);
+								const float alpha = min(0.99f, con_o.w * exp_p);
+								if (alpha < 1.0f / 255.0f) continue;
+								const float Gt = alpha * (FAST_EXP ? __expf(-0.5f * t_delta * t_delta) : expf(-0.5f * t_delta * t_delta));
+								dTdt += -0.25f * Gt / (1.0f - Gt) * abs_delta * rsigma;
+							}
+						}
+					}
+				}
+				else
+				{
+					for (int j = 0; in_range && j < limit; j++)
+					{
+						if (g_base + (uint32_t)j >= last_contributor) break;
+						const float2 xy = collected_xy[j];
+						const float2 d = { xy.x - pixf.x, xy.y - pixf.y };
+						const float4 con_o = collected_conic_opacity[j];
+						const float power = -0.5f * (con_o.x * d.x * d.x + con_o.z * d.y * d.y) - con_o.y * d.x * d.y;
+						if (power > 0.0f || power < -5.542f) continue;
+						const float4 rp = collected_ray_planes[j];
+						const float rsigma = rp.w;
+						if (rsigma <= 0.0f) continue;
+						const float t_peak = rp.x * d.x + rp.y * d.y + rp.z;
+						const float t_delta = (t_med - t_peak) * rsigma;
+						const float abs_delta = fabsf(t_delta);
+						if (abs_delta >= MEDIAN_SLOPE_CUTOFF) continue;
+						const float exp_p = FAST_EXP ? __expf(power) : exp(power);
+						const float alpha = min(0.99f, con_o.w * exp_p);
+						if (alpha < 1.0f / 255.0f) continue;
+						const float Gt = alpha * (FAST_EXP ? __expf(-0.5f * t_delta * t_delta) : expf(-0.5f * t_delta * t_delta));
+						dTdt += -0.25f * Gt / (1.0f - Gt) * abs_delta * rsigma;
+					}
+				}
+			}
+		}
+
+		median_ok = in_range && (t_med > 0.0f) && (-dTdt > MEDIAN_MIN_SLOPE);
+		if (!median_ok) { t_med = 0.0f; dTdt = 0.0f; }
 	}
 
 	if (inside)
@@ -1403,48 +3225,45 @@ void FORWARD::render(
 	if (return_median_depth)
 	{
 		const int median_iters = getMedianSplitIters();
-		if (getFastExpFlagFwd())
+		const int solver_mode = getMedianSolverMode();
+		const int compact_flag = getMedianCompactFlag();
+		const bool fast_exp = (getFastExpFlagFwd() != 0);
+#define MEDIAN_ARGS \
+			ranges, point_list, W, H, means2D, dirs, conic_opacity, ray_planes, \
+			focal_x, focal_y, final_T, n_contrib, max_contrib, \
+			out_median_depth, out_median_valid, median_t, median_dTdt, \
+			sorted_tile_ids, median_iters
+		if (solver_mode == 4)
 		{
-			medianDepthCUDA<true> << <launch_grid, block >> > (
-				ranges,
-				point_list,
-				W, H,
-				means2D,
-				dirs,
-				conic_opacity,
-				ray_planes,
-				focal_x, focal_y,
-				final_T,
-				n_contrib,
-				max_contrib,
-				out_median_depth,
-				out_median_valid,
-				median_t,
-				median_dTdt,
-				sorted_tile_ids,
-				median_iters);
+			if (fast_exp) medianDepthFastWalkCUDA<true, 8> << <launch_grid, block >> > (MEDIAN_ARGS);
+			else          medianDepthFastWalkCUDA<false, 8> << <launch_grid, block >> > (MEDIAN_ARGS);
+		}
+		else if (solver_mode == 3)
+		{
+			if (fast_exp) medianDepthFastWalkCUDA<true, 16> << <launch_grid, block >> > (MEDIAN_ARGS);
+			else          medianDepthFastWalkCUDA<false, 16> << <launch_grid, block >> > (MEDIAN_ARGS);
+		}
+		else if (solver_mode == 2)
+		{
+			if (fast_exp) medianDepthCachedSolverCUDA<true, true> << <launch_grid, block >> > (MEDIAN_ARGS);
+			else          medianDepthCachedSolverCUDA<false, true> << <launch_grid, block >> > (MEDIAN_ARGS);
+		}
+		else if (solver_mode == 1)
+		{
+			if (fast_exp) medianDepthCachedSolverCUDA<true, false> << <launch_grid, block >> > (MEDIAN_ARGS);
+			else          medianDepthCachedSolverCUDA<false, false> << <launch_grid, block >> > (MEDIAN_ARGS);
+		}
+		else if (compact_flag)
+		{
+			if (fast_exp) medianDepthCompactCUDA<true> << <launch_grid, block >> > (MEDIAN_ARGS);
+			else          medianDepthCompactCUDA<false> << <launch_grid, block >> > (MEDIAN_ARGS);
 		}
 		else
 		{
-			medianDepthCUDA<false> << <launch_grid, block >> > (
-				ranges,
-				point_list,
-				W, H,
-				means2D,
-				dirs,
-				conic_opacity,
-				ray_planes,
-				focal_x, focal_y,
-				final_T,
-				n_contrib,
-				max_contrib,
-				out_median_depth,
-				out_median_valid,
-				median_t,
-				median_dTdt,
-				sorted_tile_ids,
-				median_iters);
+			if (fast_exp) medianDepthCUDA<true> << <launch_grid, block >> > (MEDIAN_ARGS);
+			else          medianDepthCUDA<false> << <launch_grid, block >> > (MEDIAN_ARGS);
 		}
+#undef MEDIAN_ARGS
 	}
 }
 
