@@ -625,7 +625,7 @@ static int getMedianSolverMode()
 	if (mode < 0)
 	{
 		const char* e = std::getenv("VCR_MEDIAN_SOLVER");
-		mode = (e && e[0] >= '0' && e[0] <= '4') ? (e[0] - '0') : 0;
+		mode = (e && e[0] >= '0' && e[0] <= '4') ? (e[0] - '0') : 3;
 	}
 	return mode;
 }
